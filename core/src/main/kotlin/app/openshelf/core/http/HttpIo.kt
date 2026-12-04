@@ -1,12 +1,63 @@
 package app.openshelf.core.http
 
 import app.openshelf.core.store.Paths
+import app.openshelf.core.store.SeekableContent
 import app.openshelf.core.store.StoreException
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+
+internal sealed interface ByteRangeResult {
+    data object None : ByteRangeResult
+    data class Single(val start: Long, val end: Long) : ByteRangeResult
+    data object Unsatisfiable : ByteRangeResult
+}
+
+internal fun parseByteRange(header: String?, totalLength: Long): ByteRangeResult {
+    val raw = header?.trim() ?: return ByteRangeResult.None
+    if (!raw.startsWith("bytes=", ignoreCase = true)) {
+        return ByteRangeResult.None
+    }
+    val spec = raw.substring(6).trim()
+    if (spec.isEmpty() || spec.contains(',')) {
+        // Multi-range requests fall back to full representation for simplicity.
+        return ByteRangeResult.None
+    }
+    if (totalLength <= 0L) {
+        return ByteRangeResult.Unsatisfiable
+    }
+    val dash = spec.indexOf('-')
+    if (dash < 0) {
+        return ByteRangeResult.None
+    }
+    val startText = spec.substring(0, dash).trim()
+    val endText = spec.substring(dash + 1).trim()
+    return if (startText.isEmpty()) {
+        val suffix = endText.toLongOrNull() ?: return ByteRangeResult.None
+        if (suffix <= 0L) {
+            return ByteRangeResult.Unsatisfiable
+        }
+        val start = (totalLength - suffix).coerceAtLeast(0L)
+        ByteRangeResult.Single(start, totalLength - 1L)
+    } else {
+        val start = startText.toLongOrNull() ?: return ByteRangeResult.None
+        if (start < 0L || start >= totalLength) {
+            return ByteRangeResult.Unsatisfiable
+        }
+        val end = if (endText.isEmpty()) {
+            totalLength - 1L
+        } else {
+            val parsedEnd = endText.toLongOrNull() ?: return ByteRangeResult.None
+            if (parsedEnd < start) {
+                return ByteRangeResult.Unsatisfiable
+            }
+            minOf(parsedEnd, totalLength - 1L)
+        }
+        ByteRangeResult.Single(start, end)
+    }
+}
 
 internal class HttpRequest(
     val method: String,
@@ -50,6 +101,52 @@ internal class HttpReply(private val output: OutputStream) {
     }
 
     /**
+     * Streams directly from a random-access source with zero temp-file spooling
+     * and full HTTP Range / 206 Partial Content support.
+     */
+    fun sendSeekable(
+        content: SeekableContent,
+        contentType: String,
+        extra: List<Pair<String, String>> = emptyList(),
+        headOnly: Boolean = false,
+        rangeHeader: String? = null,
+        emptyError: String? = null,
+    ) {
+        val total = content.length
+        if (total == 0L && emptyError != null) {
+            throw StoreException(400, emptyError)
+        }
+        val withRanges = extra + ("Accept-Ranges" to "bytes")
+        when (val range = parseByteRange(rangeHeader, total)) {
+            ByteRangeResult.Unsatisfiable -> {
+                send(
+                    416,
+                    ByteArray(0),
+                    TEXT,
+                    withRanges + ("Content-Range" to "bytes */$total"),
+                    headOnly = true,
+                )
+            }
+            is ByteRangeResult.Single -> {
+                val length = range.end - range.start + 1L
+                val headers = withRanges + ("Content-Range" to "bytes ${range.start}-${range.end}/$total")
+                writeHead(206, length, contentType, headers)
+                if (!headOnly && length > 0L) {
+                    copySeekable(content, range.start, length, output)
+                }
+                output.flush()
+            }
+            ByteRangeResult.None -> {
+                writeHead(200, total, contentType, withRanges)
+                if (!headOnly && total > 0L) {
+                    copySeekable(content, 0L, total, output)
+                }
+                output.flush()
+            }
+        }
+    }
+
+    /**
      * Sends the bytes actually available on [input].
      * A metadata length of 0, or a length far larger than the stream, must not produce an empty
      * body or a Content-Length the client waits on forever.
@@ -68,12 +165,12 @@ internal class HttpReply(private val output: OutputStream) {
         }
         val temp = File.createTempFile("openshelf-body", ".part")
         try {
-            val pending = ByteArray(8192)
+            val pending = ByteArray(STREAM_BUFFER_SIZE)
             var pendingLength = 0
             var total = 0L
             var overflow = false
             temp.outputStream().use { staged ->
-                val buffer = ByteArray(8192)
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
                 var zeros = 0
                 while (true) {
                     val count = input.read(buffer)
@@ -133,10 +230,12 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("Content-Type: ").append(contentType).append("\r\n")
         head.append("Transfer-Encoding: chunked\r\n")
         head.append("Connection: close\r\n")
-        head.append("Server: QuickTempOpenServer/0.1.7\r\n")
+        head.append("Server: QuickTempOpenServer/0.1.13\r\n")
         head.append("Referrer-Policy: no-referrer\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
-        head.append("Cache-Control: no-store\r\n")
+        if (extra.none { it.first.equals("Cache-Control", ignoreCase = true) }) {
+            head.append("Cache-Control: no-store\r\n")
+        }
         for ((name, value) in extra) {
             head.append(name).append(": ").append(value).append("\r\n")
         }
@@ -153,10 +252,12 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("Content-Type: ").append(contentType).append("\r\n")
         head.append("Content-Length: ").append(length).append("\r\n")
         head.append("Connection: close\r\n")
-        head.append("Server: QuickTempOpenServer/0.1.7\r\n")
+        head.append("Server: QuickTempOpenServer/0.1.13\r\n")
         head.append("Referrer-Policy: no-referrer\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
-        head.append("Cache-Control: no-store\r\n")
+        if (extra.none { it.first.equals("Cache-Control", ignoreCase = true) }) {
+            head.append("Cache-Control: no-store\r\n")
+        }
         for ((name, value) in extra) {
             head.append(name).append(": ").append(value).append("\r\n")
         }
@@ -170,9 +271,11 @@ internal fun reasonPhrase(status: Int): String = when (status) {
     200 -> "OK"
     201 -> "Created"
     204 -> "No Content"
+    206 -> "Partial Content"
     207 -> "Multi-Status"
     302 -> "Found"
     303 -> "See Other"
+    304 -> "Not Modified"
     400 -> "Bad Request"
     401 -> "Unauthorized"
     403 -> "Forbidden"
@@ -181,8 +284,12 @@ internal fun reasonPhrase(status: Int): String = when (status) {
     409 -> "Conflict"
     412 -> "Precondition Failed"
     413 -> "Payload Too Large"
+    416 -> "Range Not Satisfiable"
+    423 -> "Locked"
+    429 -> "Too Many Requests"
     500 -> "Internal Server Error"
     501 -> "Not Implemented"
+    503 -> "Service Unavailable"
     else -> "Status"
 }
 
@@ -371,7 +478,7 @@ internal class ChunkedInputStream(
 }
 
 internal class ChunkedOutputStream(private val raw: OutputStream) : OutputStream() {
-    private val buffer = ByteArray(8192)
+    private val buffer = ByteArray(STREAM_BUFFER_SIZE)
     private var filled: Int = 0
     private var closed: Boolean = false
 
@@ -430,9 +537,34 @@ private object EmptyBody : InputStream() {
 }
 
 private const val MEASURE_LIMIT: Long = 64L * 1024L * 1024L
+private const val STREAM_BUFFER_SIZE: Int = 32 * 1024
+
+private fun copySeekable(content: SeekableContent, start: Long, length: Long, output: OutputStream) {
+    val buffer = ByteArray(STREAM_BUFFER_SIZE)
+    var position = start
+    var remaining = length
+    var zeros = 0
+    while (remaining > 0L) {
+        val want = minOf(buffer.size.toLong(), remaining).toInt()
+        val count = content.readAt(position, buffer, 0, want)
+        if (count < 0) {
+            return
+        }
+        if (count == 0) {
+            if (++zeros > 8) {
+                throw IOException("讀取停住")
+            }
+            continue
+        }
+        zeros = 0
+        output.write(buffer, 0, count)
+        position += count
+        remaining -= count
+    }
+}
 
 private fun copyLimited(input: InputStream, output: OutputStream, length: Long) {
-    val buffer = ByteArray(8192)
+    val buffer = ByteArray(STREAM_BUFFER_SIZE)
     var remaining = length
     var zeros = 0
     while (remaining > 0L) {
@@ -453,7 +585,7 @@ private fun copyLimited(input: InputStream, output: OutputStream, length: Long) 
 }
 
 private fun copyFully(input: InputStream, output: OutputStream) {
-    val buffer = ByteArray(8192)
+    val buffer = ByteArray(STREAM_BUFFER_SIZE)
     var zeros = 0
     while (true) {
         val count = input.read(buffer)

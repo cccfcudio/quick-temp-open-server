@@ -1,6 +1,9 @@
 package app.openshelf.share
 
+import android.content.Context
+import android.net.ConnectivityManager
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface
 
 object NetInfo {
@@ -21,6 +24,29 @@ object NetInfo {
             }
         }
         return hosts.distinct().sortedByDescending { privateLan(it) }
+    }
+
+    fun dnsServers(context: Context): List<String> {
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+            val network = cm.activeNetwork ?: return emptyList()
+            val props = cm.getLinkProperties(network) ?: return emptyList()
+            props.dnsServers.mapNotNull { addr ->
+                if (addr.isLoopbackAddress || addr.isAnyLocalAddress) {
+                    return@mapNotNull null
+                }
+                val raw = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+                if (raw.isEmpty()) {
+                    null
+                } else if (addr is Inet6Address) {
+                    "[$raw]:53"
+                } else {
+                    "$raw:53"
+                }
+            }.distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun privateLan(ip: String): Boolean {

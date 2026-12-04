@@ -8,10 +8,13 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class CloudflaredRunner(private val context: Context) {
+    @Volatile
     private var process: Process? = null
+    private val lock = Any()
 
     fun start(
         originUrl: String,
+        dnsServers: List<String> = emptyList(),
         onLog: (String) -> Unit,
         onUrl: (String) -> Unit,
         onExit: (Int) -> Unit,
@@ -26,11 +29,22 @@ class CloudflaredRunner(private val context: Context) {
             .redirectErrorStream(true)
             .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
             .apply {
-                environment()["HOME"] = home.absolutePath
-                environment()["TMPDIR"] = context.cacheDir.absolutePath
+                val env = environment()
+                env["HOME"] = home.absolutePath
+                env["TMPDIR"] = context.cacheDir.absolutePath
+                if (dnsServers.isNotEmpty()) {
+                    env["OPENSHELF_DNS_SERVERS"] = dnsServers.joinToString(",")
+                }
             }
             .start()
-        process = started
+        val previous = synchronized(lock) {
+            val old = process
+            process = started
+            old
+        }
+        if (previous != null) {
+            terminate(previous)
+        }
         Thread {
             try {
                 started.inputStream.bufferedReader().useLines { lines ->
@@ -51,7 +65,17 @@ class CloudflaredRunner(private val context: Context) {
                     Thread.currentThread().interrupt()
                     -1
                 }
-                onExit(code)
+                val isCurrent = synchronized(lock) {
+                    if (process === started) {
+                        process = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (isCurrent) {
+                    onExit(code)
+                }
             }
         }.apply {
             isDaemon = true
@@ -70,11 +94,25 @@ class CloudflaredRunner(private val context: Context) {
     }
 
     fun stop() {
-        val current = process ?: return
-        process = null
-        current.destroy()
-        if (!current.waitFor(2, TimeUnit.SECONDS)) {
-            current.destroyForcibly()
+        val current = synchronized(lock) {
+            val running = process
+            process = null
+            running
+        } ?: return
+        terminate(current)
+    }
+
+    private fun terminate(target: Process) {
+        try {
+            target.destroy()
+            if (!target.waitFor(2, TimeUnit.SECONDS)) {
+                target.destroyForcibly()
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            target.destroyForcibly()
+        } catch (_: Exception) {
+            target.destroyForcibly()
         }
     }
 

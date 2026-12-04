@@ -32,9 +32,16 @@ class ShareService : Service() {
         channel.description = getString(R.string.keepalive_running_banner)
         manager.createNotificationChannel(channel)
         ShareHub.setListener { state ->
-            if (alive) {
-                updateNotification(state)
+            if (!alive) {
+                return@setListener
             }
+            if (state.phase == ServerPhase.STOPPED && state.tunnelPhase !is TunnelPhase.Starting) {
+                alive = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return@setListener
+            }
+            updateNotification(state)
         }
     }
 
@@ -80,6 +87,7 @@ class ShareService : Service() {
 
     private fun updateNotification(state: ShareUiState) {
         val text = when {
+            state.tunnelPhase is TunnelPhase.Unreachable -> state.tunnelPhase.message
             state.publicUrl != null -> state.publicUrl
             state.phase == ServerPhase.RUNNING && state.lanHosts.isNotEmpty() ->
                 "http://${state.lanHosts.first()}:${state.port}/"

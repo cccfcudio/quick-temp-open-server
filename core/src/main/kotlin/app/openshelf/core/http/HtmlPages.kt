@@ -811,7 +811,7 @@ private fun uploadForms(mountId: String, relative: String): String {
             <h2>上載</h2>
             <input type="hidden" name="mount" value="${esc(mountId)}">
             <input type="hidden" name="dir" value="${esc(relative)}">
-            <p><input type="file" name="file" required></p>
+            <p><input type="file" name="file" multiple required></p>
             <p><button type="submit">上載</button></p>
           </form>
           <form method="post" action="/mkdir">

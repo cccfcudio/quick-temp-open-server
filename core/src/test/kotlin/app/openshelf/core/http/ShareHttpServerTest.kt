@@ -12,6 +12,9 @@ import app.openshelf.core.store.FileStore
 import app.openshelf.core.store.Paths
 import app.openshelf.core.store.StoreException
 import app.openshelf.core.tunnel.CloudflaredCommand
+import app.openshelf.core.tunnel.HealthVerdict
+import app.openshelf.core.tunnel.TunnelHealth
+import app.openshelf.core.tunnel.TunnelHealthTracker
 import app.openshelf.core.tunnel.TunnelLogParser
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
@@ -594,6 +597,283 @@ class ShareHttpServerTest {
         }
         assertTrue(thrown)
         assertEquals(4, DriverCatalog.upcoming.size)
+    }
+
+    @Test
+    fun tunnelHealthPolicyAndTracker() {
+        assertTrue(TunnelHealth.isHealthyHealthz(200, """{"ok":true}"""))
+        assertFalse(TunnelHealth.isHealthyHealthz(530, "Origin Error"))
+        assertFalse(TunnelHealth.isHealthyHealthz(502, "Bad Gateway"))
+        assertFalse(TunnelHealth.isHealthyHealthz(200, "<html>error</html>"))
+
+        val tracker = TunnelHealthTracker(maxConsecutiveFailures = 3)
+        assertEquals(HealthVerdict.DEGRADED, tracker.recordFailure())
+        assertEquals(HealthVerdict.DEGRADED, tracker.recordFailure())
+        assertEquals(HealthVerdict.HEALTHY, tracker.recordSuccess())
+        assertEquals(0, tracker.failures())
+        assertEquals(HealthVerdict.DEGRADED, tracker.recordFailure())
+        assertEquals(HealthVerdict.DEGRADED, tracker.recordFailure())
+        assertEquals(HealthVerdict.FAILED, tracker.recordFailure())
+
+        val autoArgs = CloudflaredCommand.arguments("http://127.0.0.1:28765")
+        val edgeIdx = autoArgs.indexOf("--edge-ip-version")
+        assertTrue(edgeIdx >= 0 && autoArgs[edgeIdx + 1] == "auto")
+    }
+
+    @Test
+    fun passwordChangeInvalidatesSessionsAndPreviewTokenIsScoped() {
+        var currentPassword = "secret1"
+        val root = Files.createTempDirectory("openshelf-sec").toFile()
+        val store = DirectoryFileStore(listOf(DirectoryFileStore.Root("share", "分享夾", root)))
+        val server = ShareHttpServer(
+            store = store,
+            password = { currentPassword },
+            bindHost = "127.0.0.1",
+            requestedPort = 0,
+            preview = JvmJpegPreview(store),
+        )
+        server.start()
+        try {
+            val picture = BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB)
+            ImageIO.write(picture, "png", File(root, "pic.png"))
+
+            val login = exchange(
+                server.port,
+                request(
+                    "POST",
+                    "/login",
+                    extra = listOf("X-Forwarded-Proto" to "https"),
+                    body = "password=secret1&next=%2F".toByteArray(Charsets.UTF_8),
+                ),
+            )
+            assertEquals(302, login.status)
+            val setCookie = login.headers["set-cookie"] ?: error("missing set-cookie")
+            assertTrue(setCookie.contains("Secure"))
+            val cookiePair = setCookie.substringBefore(';')
+
+            val page = exchange(
+                server.port,
+                request("GET", "/browse/share/", extra = listOf("Cookie" to cookiePair)),
+            ).body.toString(Charsets.UTF_8)
+            val previewToken = Regex("edge=96&amp;t=([0-9a-f]+)").find(page)?.groupValues?.get(1)
+                ?: error("missing preview token")
+
+            // Preview token works for /thumb/ but MUST NOT grant full session access on /
+            val thumbOk = exchange(
+                server.port,
+                request("GET", "/thumb/share/pic.png?edge=96&t=$previewToken"),
+            )
+            assertEquals(200, thumbOk.status)
+            assertTrue(thumbOk.headers["cache-control"]?.contains("max-age=300") == true)
+            val etag = thumbOk.headers["etag"] ?: error("missing etag")
+            val thumbCached = exchange(
+                server.port,
+                request("GET", "/thumb/share/pic.png?edge=96&t=$previewToken", extra = listOf("If-None-Match" to etag)),
+            )
+            assertEquals(304, thumbCached.status)
+
+            val previewAsCookie = exchange(
+                server.port,
+                request("GET", "/", extra = listOf("Cookie" to "openshelf_session=$previewToken")),
+            )
+            assertEquals(401, previewAsCookie.status)
+
+            // Cross-site cookie POST is rejected with 403
+            val crossSite = exchange(
+                server.port,
+                request(
+                    "POST",
+                    "/mkdir",
+                    extra = listOf(
+                        "Cookie" to cookiePair,
+                        "Sec-Fetch-Site" to "cross-site",
+                    ),
+                    body = "mount=share&dir=&name=evil".toByteArray(Charsets.UTF_8),
+                ),
+            )
+            assertEquals(403, crossSite.status)
+
+            // Changing password immediately invalidates old session cookie & preview token
+            currentPassword = "secret2"
+            val staleCookie = exchange(
+                server.port,
+                request("GET", "/", extra = listOf("Cookie" to cookiePair)),
+            )
+            assertEquals(401, staleCookie.status)
+            val staleThumb = exchange(
+                server.port,
+                request("GET", "/thumb/share/pic.png?edge=96&t=$previewToken"),
+            )
+            assertEquals(401, staleThumb.status)
+        } finally {
+            server.stop()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun loginRateLimitsPerForwardedClientIp() {
+        val root = Files.createTempDirectory("openshelf-rl").toFile()
+        val store = DirectoryFileStore(listOf(DirectoryFileStore.Root("share", "分享夾", root)))
+        val server = ShareHttpServer(
+            store = store,
+            password = { "secret" },
+            bindHost = "127.0.0.1",
+            requestedPort = 0,
+            maxAuthFailuresPerMinute = 3,
+        )
+        server.start()
+        try {
+            repeat(3) {
+                val fail = exchange(
+                    server.port,
+                    request(
+                        "POST",
+                        "/login",
+                        extra = listOf("CF-Connecting-IP" to "203.0.113.10"),
+                        body = "password=wrong".toByteArray(Charsets.UTF_8),
+                    ),
+                )
+                assertEquals(401, fail.status)
+            }
+            val blocked = exchange(
+                server.port,
+                request(
+                    "POST",
+                    "/login",
+                    extra = listOf("CF-Connecting-IP" to "203.0.113.10"),
+                    body = "password=secret".toByteArray(Charsets.UTF_8),
+                ),
+            )
+            assertEquals(429, blocked.status)
+            assertNotNull(blocked.headers["retry-after"])
+
+            // Different external IP behind Cloudflare is unaffected
+            val otherUser = exchange(
+                server.port,
+                request(
+                    "POST",
+                    "/login",
+                    extra = listOf("CF-Connecting-IP" to "203.0.113.20"),
+                    body = "password=secret".toByteArray(Charsets.UTF_8),
+                ),
+            )
+            assertEquals(302, otherUser.status)
+        } finally {
+            server.stop()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rangeRequestsMultiUploadAndWebDavClass2() {
+        withServer(password = "secret") { server, root ->
+            File(root, "alpha.txt").writeText("0123456789")
+
+            val full = exchange(server.port, request("GET", "/raw/share/alpha.txt", auth = "secret"))
+            assertEquals(200, full.status)
+            assertEquals("bytes", full.headers["accept-ranges"])
+            assertEquals("0123456789", full.body.toString(Charsets.UTF_8))
+
+            val partial = exchange(
+                server.port,
+                request("GET", "/raw/share/alpha.txt", auth = "secret", extra = listOf("Range" to "bytes=2-5")),
+            )
+            assertEquals(206, partial.status)
+            assertEquals("bytes 2-5/10", partial.headers["content-range"])
+            assertEquals("2345", partial.body.toString(Charsets.UTF_8))
+
+            val suffix = exchange(
+                server.port,
+                request("GET", "/raw/share/alpha.txt", auth = "secret", extra = listOf("Range" to "bytes=-3")),
+            )
+            assertEquals(206, suffix.status)
+            assertEquals("789", suffix.body.toString(Charsets.UTF_8))
+
+            val badRange = exchange(
+                server.port,
+                request("GET", "/raw/share/alpha.txt", auth = "secret", extra = listOf("Range" to "bytes=99-120")),
+            )
+            assertEquals(416, badRange.status)
+            assertEquals("bytes */10", badRange.headers["content-range"])
+
+            // Multi-file upload
+            val boundary = "multibound"
+            val multipart = (
+                "--$boundary\r\n" +
+                    "Content-Disposition: form-data; name=\"mount\"\r\n\r\nshare\r\n" +
+                    "--$boundary\r\n" +
+                    "Content-Disposition: form-data; name=\"dir\"\r\n\r\n\r\n" +
+                    "--$boundary\r\n" +
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"one.txt\"\r\n\r\nfirst\r\n" +
+                    "--$boundary\r\n" +
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"two.txt\"\r\n\r\nsecond\r\n" +
+                    "--$boundary--\r\n"
+                ).toByteArray(Charsets.UTF_8)
+            val uploaded = exchange(
+                server.port,
+                request(
+                    "POST",
+                    "/upload",
+                    auth = "secret",
+                    extra = listOf("Content-Type" to "multipart/form-data; boundary=$boundary"),
+                    body = multipart,
+                ),
+            )
+            assertEquals(302, uploaded.status)
+            assertEquals("first", File(root, "one.txt").readText())
+            assertEquals("second", File(root, "two.txt").readText())
+
+            // WebDAV Class 2: OPTIONS, COPY, LOCK, UNLOCK
+            val options = exchange(server.port, request("OPTIONS", "/dav/", auth = "secret"))
+            assertEquals(200, options.status)
+            assertEquals("1, 2", options.headers["dav"])
+            assertTrue(options.headers["allow"]?.contains("LOCK") == true)
+            assertTrue(options.headers["allow"]?.contains("COPY") == true)
+
+            val copied = exchange(
+                server.port,
+                request(
+                    "COPY",
+                    "/dav/share/alpha.txt",
+                    auth = "secret",
+                    extra = listOf("Destination" to "/dav/share/beta.txt"),
+                ),
+            )
+            assertEquals(201, copied.status)
+            assertEquals("0123456789", File(root, "beta.txt").readText())
+
+            val noOverwrite = exchange(
+                server.port,
+                request(
+                    "COPY",
+                    "/dav/share/alpha.txt",
+                    auth = "secret",
+                    extra = listOf("Destination" to "/dav/share/beta.txt", "Overwrite" to "F"),
+                ),
+            )
+            assertEquals(412, noOverwrite.status)
+
+            val locked = exchange(
+                server.port,
+                request("LOCK", "/dav/share/beta.txt", auth = "secret", body = ByteArray(0)),
+            )
+            assertEquals(200, locked.status)
+            val lockToken = locked.headers["lock-token"] ?: error("missing Lock-Token")
+            assertTrue(lockToken.contains("opaquelocktoken:"))
+            assertTrue(locked.body.toString(Charsets.UTF_8).contains("lockdiscovery"))
+
+            val unlocked = exchange(
+                server.port,
+                request(
+                    "UNLOCK",
+                    "/dav/share/beta.txt",
+                    auth = "secret",
+                    extra = listOf("Lock-Token" to lockToken),
+                ),
+            )
+            assertEquals(204, unlocked.status)
+        }
     }
 
     private fun withServer(

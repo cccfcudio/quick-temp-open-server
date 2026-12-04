@@ -5,6 +5,7 @@ import app.openshelf.core.model.MountInfo
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 
 class DirectoryFileStore(
     private val roots: () -> List<Root>,
@@ -55,6 +56,29 @@ class DirectoryFileStore(
             throw StoreException(400, "唔係檔案")
         }
         return file.inputStream()
+    }
+
+    override fun openSeekable(mountId: String, relativePath: String): SeekableContent {
+        val file = resolve(mountId, relativePath)
+        if (!file.exists()) {
+            throw StoreException(404, "搵唔到")
+        }
+        if (!file.isFile) {
+            throw StoreException(400, "唔係檔案")
+        }
+        val raf = RandomAccessFile(file, "r")
+        return object : SeekableContent {
+            override val length: Long = raf.length()
+
+            override fun readAt(position: Long, buffer: ByteArray, offset: Int, count: Int): Int {
+                raf.seek(position)
+                return raf.read(buffer, offset, count)
+            }
+
+            override fun close() {
+                raf.close()
+            }
+        }
     }
 
     override fun writeFile(mountId: String, relativePath: String, data: InputStream) {

@@ -1,6 +1,8 @@
 package app.openshelf.core.http
 
 import app.openshelf.core.auth.AccessGuard
+import app.openshelf.core.auth.AuthOutcome
+import app.openshelf.core.auth.AuthRateLimiter
 import app.openshelf.core.auth.SessionStore
 import app.openshelf.core.auth.Token
 import app.openshelf.core.auth.cookieValue
@@ -22,7 +24,10 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.util.concurrent.Executors
+import java.net.URI
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 class ShareHttpServer(
@@ -35,6 +40,7 @@ class ShareHttpServer(
     private val maxUploadBytes: Long = ShareDefaults.MAX_UPLOAD_BYTES,
     private val authFailDelayMs: Long = 0L,
     private val preview: JpegPreview? = null,
+    private val maxAuthFailuresPerMinute: Int = 10,
 ) {
     var port: Int = -1
         private set
@@ -45,8 +51,20 @@ class ShareHttpServer(
     private var acceptThread: Thread? = null
     private val sessions = SessionStore()
     private val guard = AccessGuard(password, username, sessions)
-    private val workers = Executors.newFixedThreadPool(8) { runnable ->
+    private val rateLimiter = AuthRateLimiter(maxFailures = maxAuthFailuresPerMinute)
+    private val davLocks = DavLockManager()
+    private val workers = ThreadPoolExecutor(
+        8,
+        32,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(128),
+    ) { runnable ->
         Thread(runnable, "openshelf-http").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+
+    fun invalidateSessions() {
+        guard.clearSessions()
     }
 
     fun start() {
@@ -87,7 +105,11 @@ class ShareHttpServer(
         while (running) {
             try {
                 val client = socket.accept()
-                workers.execute { handle(client) }
+                try {
+                    workers.execute { handle(client) }
+                } catch (_: RejectedExecutionException) {
+                    rejectBusy(client)
+                }
             } catch (error: SocketTimeoutException) {
                 continue
             } catch (error: IOException) {
@@ -95,6 +117,17 @@ class ShareHttpServer(
                     log("accept ${error.message}")
                 }
             }
+        }
+    }
+
+    private fun rejectBusy(client: Socket) {
+        try {
+            client.use { socket ->
+                val reply = HttpReply(socket.getOutputStream())
+                reply.send(503, "伺服器忙碌中，請稍後再試".toByteArray(Charsets.UTF_8), TEXT, listOf("Retry-After" to "2"))
+            }
+        } catch (_: IOException) {
+            // Best effort busy response.
         }
     }
 
@@ -106,18 +139,35 @@ class ShareHttpServer(
             var request: HttpRequest? = null
             try {
                 request = readHttpRequest(socket.getInputStream(), maxUploadBytes)
-                if (!isPublic(request) && !guard.allow(request.headers) && !previewSession(request)) {
-                    if (authFailDelayMs > 0L) {
-                        Thread.sleep(authFailDelayMs)
+                val clientIp = clientKey(socket, request.headers)
+                if (!isPublic(request)) {
+                    val retryAfter = rateLimiter.retryAfterSeconds(clientIp)
+                    if (retryAfter > 0L) {
+                        tooManyRequests(reply, request, retryAfter)
+                        return
                     }
-                    unauthorized(reply, request)
-                    return
+                    val auth = guard.authenticate(request.headers)
+                    if (auth == AuthOutcome.DENIED && !previewSession(request)) {
+                        rateLimiter.recordFailure(clientIp)
+                        val delay = authFailDelayMs.coerceIn(0L, 200L)
+                        if (delay > 0L) {
+                            Thread.sleep(delay)
+                        }
+                        unauthorized(reply, request)
+                        return
+                    }
+                    if (auth == AuthOutcome.HEADER || auth == AuthOutcome.COOKIE) {
+                        rateLimiter.recordSuccess(clientIp)
+                    }
+                    if (auth == AuthOutcome.COOKIE && request.method == "POST" && isCrossSite(request)) {
+                        throw StoreException(403, "跨站請求已被拒絕")
+                    }
                 }
                 val expect = request.headers["expect"]
                 if (expect != null && expect.contains("100-continue", ignoreCase = true)) {
                     reply.continue100()
                 }
-                route(reply, request)
+                route(reply, request, clientIp)
             } catch (error: StoreException) {
                 sendError(reply, request, error.status, error.message ?: "請求失敗")
             } catch (error: InterruptedException) {
@@ -139,14 +189,14 @@ class ShareHttpServer(
         return request.path == "/login" && (request.method == "GET" || request.method == "HEAD" || request.method == "POST")
     }
 
-    private fun route(reply: HttpReply, request: HttpRequest) {
+    private fun route(reply: HttpReply, request: HttpRequest, clientIp: String) {
         val head = request.method == "HEAD"
         when {
             request.path == "/healthz" && (request.method == "GET" || head) ->
                 reply.send(200, """{"ok":true}""".toByteArray(Charsets.UTF_8), JSON, headOnly = head)
             request.path == "/login" && (request.method == "GET" || head) ->
                 reply.send(200, loginPage(request.query["next"], username = authUsername()).toByteArray(Charsets.UTF_8), HTML, htmlHeaders(), head)
-            request.path == "/login" && request.method == "POST" -> login(reply, request)
+            request.path == "/login" && request.method == "POST" -> login(reply, request, clientIp)
             request.path == "/" && (request.method == "GET" || head) ->
                 reply.send(200, homePage(store).toByteArray(Charsets.UTF_8), HTML, htmlHeaders(), head)
             request.path == "/browse" || request.path.startsWith("/browse/") -> browse(reply, request, head)
@@ -159,29 +209,42 @@ class ShareHttpServer(
             request.path == "/zip" && request.method == "POST" -> zipSelection(reply, request)
             request.path == "/download" && request.method == "POST" -> downloadSelection(reply, request)
             request.path == "/zip" || request.path.startsWith("/zip/") -> zipFolder(reply, request)
-            request.path == "/dav" || request.path.startsWith("/dav/") -> handleWebDav(reply, request, store)
+            request.path == "/dav" || request.path.startsWith("/dav/") -> handleWebDav(reply, request, store, davLocks)
             request.path.startsWith("/api/fs/") -> handleJsonApi(reply, request, store, port, head)
             else -> reply.send(404, "搵唔到".toByteArray(Charsets.UTF_8), TEXT)
         }
     }
 
-    private fun login(reply: HttpReply, request: HttpRequest) {
+    private fun login(reply: HttpReply, request: HttpRequest, clientIp: String) {
+        val retryAfter = rateLimiter.retryAfterSeconds(clientIp)
+        if (retryAfter > 0L) {
+            tooManyRequests(reply, request, retryAfter)
+            return
+        }
         val form = Paths.parseQuery(readSmallBody(request, 64 * 1024).toString(Charsets.UTF_8))
         val next = safeNext(form["next"])
         val expected = password()
         val given = form["password"] ?: ""
-        if (expected.isNotEmpty() && !Token.constantEquals(expected, given)) {
+        val givenUser = form["username"]?.trim()
+        val userMismatch = !givenUser.isNullOrEmpty() && !Token.constantEquals(authUsername(), givenUser)
+        if (expected.isNotEmpty() && (userMismatch || !Token.constantEquals(expected, given))) {
+            rateLimiter.recordFailure(clientIp)
+            val delay = authFailDelayMs.coerceIn(0L, 200L)
+            if (delay > 0L) {
+                Thread.sleep(delay)
+            }
             reply.send(401, loginPage(next, failed = true, username = authUsername()).toByteArray(Charsets.UTF_8), HTML, listOf(BASIC) + htmlHeaders())
             return
         }
-        val token = sessions.issue()
+        rateLimiter.recordSuccess(clientIp)
+        val token = guard.issueSession()
         reply.send(
             302,
             ByteArray(0),
             TEXT,
             listOf(
                 "Location" to next,
-                "Set-Cookie" to "${ShareDefaults.SESSION_COOKIE}=$token; Path=/; HttpOnly; SameSite=Lax",
+                sessionCookie(token, isHttps(request)),
             ),
         )
     }
@@ -204,7 +267,8 @@ class ShareHttpServer(
         val options = Listing.parse(request.query, saved)
         val page = request.query["page"]?.toIntOrNull() ?: 1
         val name = store.mounts().firstOrNull { it.id == location.first }?.displayName ?: location.first
-        val token = listingSession(request)
+        val session = listingSession(request)
+        val previewToken = if (password().isEmpty()) null else guard.issuePreview()
         val html = browsePage(
             name,
             location.first,
@@ -213,20 +277,20 @@ class ShareHttpServer(
             options,
             pickAll = request.query["pick"] == "1",
             page = page,
-            previewToken = token,
+            previewToken = previewToken,
         )
-        val headers = if (token == null) {
-            listingHeaders(options)
+        val secure = isHttps(request)
+        val headers = if (session == null) {
+            listingHeaders(options, secure)
         } else {
-            listOf(sessionCookie(token)) + listingHeaders(options)
+            listOf(sessionCookie(session, secure)) + listingHeaders(options, secure)
         }
         reply.send(200, html.toByteArray(Charsets.UTF_8), HTML, headers, head)
     }
 
     /**
-     * Image requests do not repeat the Authorization header from a
-     * https://user:pass@host link, and Cloudflare forwards those page loads
-     * as plain HTTP. The listing embeds a session token on each thumb URL.
+     * Ensures authenticated browser visits hold a session cookie even when initially
+     * opened via https://user:pass@host. Thumbnails use a separate read-only preview token.
      */
     private fun listingSession(request: HttpRequest): String? {
         if (password().isEmpty()) {
@@ -250,11 +314,12 @@ class ShareHttpServer(
             return false
         }
         val token = request.query["t"] ?: return false
-        return guard.validSession(token)
+        return guard.validPreview(token)
     }
 
-    private fun sessionCookie(token: String): Pair<String, String> {
-        return "Set-Cookie" to "${ShareDefaults.SESSION_COOKIE}=$token; Path=/; HttpOnly; SameSite=Lax"
+    private fun sessionCookie(token: String, secure: Boolean): Pair<String, String> {
+        val suffix = if (secure) "; Secure" else ""
+        return "Set-Cookie" to "${ShareDefaults.SESSION_COOKIE}=$token; Path=/; HttpOnly; SameSite=Lax$suffix"
     }
 
     private fun batch(reply: HttpReply, request: HttpRequest) {
@@ -404,8 +469,18 @@ class ShareHttpServer(
         if (icon != FileIcon.IMAGE && icon != FileIcon.VIDEO) {
             throw StoreException(404, "沒有預覽")
         }
+        val edge = PreviewSizing.edge(request.query["edge"])
+        val etag = "\"${stat.modifiedEpochMs}-${stat.size}-$edge\""
+        val cacheHeaders = listOf(
+            "Cache-Control" to "private, max-age=300",
+            "ETag" to etag,
+        )
+        if (request.headers["if-none-match"]?.trim() == etag) {
+            reply.send(304, ByteArray(0), "image/jpeg", cacheHeaders, headOnly = true)
+            return
+        }
         val bytes = try {
-            maker.jpeg(location.first, location.second, PreviewSizing.edge(request.query["edge"]))
+            maker.jpeg(location.first, location.second, edge)
         } catch (error: StoreException) {
             throw error
         } catch (error: Exception) {
@@ -414,7 +489,7 @@ class ShareHttpServer(
         if (bytes == null || bytes.isEmpty() || bytes.size > 512 * 1024) {
             throw StoreException(404, "沒有預覽")
         }
-        reply.send(200, bytes, "image/jpeg", emptyList(), head)
+        reply.send(200, bytes, "image/jpeg", cacheHeaders, head)
     }
 
     private fun raw(reply: HttpReply, request: HttpRequest, head: Boolean) {
@@ -436,15 +511,30 @@ class ShareHttpServer(
                 val forceDownload = request.query["download"] == "1"
                 val extra = listOf("Content-Disposition" to contentDisposition(stat.name, forceDownload))
                 val type = if (forceDownload) "application/octet-stream" else mimeFor(stat.name)
-                store.openRead(location.first, location.second).use { input ->
-                    reply.deliverStream(
-                        input,
-                        type,
-                        extra,
-                        headOnly = head,
-                        declaredLength = stat.size,
-                        emptyError = if (forceDownload) "呢個檔案係空嘅" else null,
-                    )
+                val emptyError = if (forceDownload) "呢個檔案係空嘅" else null
+                val seekable = store.openSeekable(location.first, location.second)
+                if (seekable != null) {
+                    seekable.use { content ->
+                        reply.sendSeekable(
+                            content = content,
+                            contentType = type,
+                            extra = extra,
+                            headOnly = head,
+                            rangeHeader = request.headers["range"],
+                            emptyError = emptyError,
+                        )
+                    }
+                } else {
+                    store.openRead(location.first, location.second).use { input ->
+                        reply.deliverStream(
+                            input,
+                            type,
+                            extra,
+                            headOnly = head,
+                            declaredLength = stat.size,
+                            emptyError = emptyError,
+                        )
+                    }
                 }
             }
             else -> throw StoreException(405, "方法唔支援")
@@ -457,21 +547,23 @@ class ShareHttpServer(
             throw StoreException(400, "請用 multipart")
         }
         val spool = spoolBody(request, maxUploadBytes)
-        var parsed: ParsedForm? = null
         try {
-            parsed = parseMultipart(spool, type)
+            val parsed = parseMultipart(spool, type)
             val mount = parsed.fields["mount"] ?: throw StoreException(400, "缺少掛載")
             if (!Paths.isMountId(mount)) {
                 throw StoreException(400, "路徑唔合法")
             }
             val directory = Paths.normalizeRelative(parsed.fields["dir"] ?: "") ?: throw StoreException(400, "路徑唔合法")
-            val file = parsed.files.firstOrNull() ?: throw StoreException(400, "缺少檔案")
-            val relative = if (directory.isEmpty()) file.filename else "$directory/${file.filename}"
-            file.file.inputStream().use { input -> store.writeFile(mount, relative, input) }
+            if (parsed.files.isEmpty()) {
+                throw StoreException(400, "缺少檔案")
+            }
+            for (file in parsed.files) {
+                val relative = if (directory.isEmpty()) file.filename else "$directory/${file.filename}"
+                file.openStream().use { input -> store.writeFile(mount, relative, input) }
+            }
             reply.send(302, ByteArray(0), TEXT, listOf("Location" to Paths.joinUrl("/browse", mount, directory)))
         } finally {
             spool.delete()
-            parsed?.files?.forEach { it.file.delete() }
         }
     }
 
@@ -539,8 +631,62 @@ class ShareHttpServer(
         )
     }
 
-    private fun listingHeaders(options: ListingOptions): List<Pair<String, String>> {
-        val cookie = "${Listing.COOKIE}=${Listing.encodeCookie(options)}; Path=/; HttpOnly; SameSite=Lax"
+    private fun tooManyRequests(reply: HttpReply, request: HttpRequest, retryAfterSeconds: Long) {
+        val headers = listOf("Retry-After" to retryAfterSeconds.toString())
+        val message = "登入嘗試太多次，請 $retryAfterSeconds 秒後再試"
+        if (request.path.startsWith("/api/")) {
+            reply.send(429, jsonError(429, message), JSON, headers)
+        } else if (acceptsHtml(request.headers) && !request.path.startsWith("/dav")) {
+            reply.send(429, errorPage(message).toByteArray(Charsets.UTF_8), HTML, headers + htmlHeaders())
+        } else {
+            reply.send(429, message.toByteArray(Charsets.UTF_8), TEXT, headers)
+        }
+    }
+
+    private fun clientKey(socket: Socket, headers: Map<String, String>): String {
+        val remote = socket.inetAddress?.hostAddress ?: "unknown"
+        if (remote == "127.0.0.1" || remote == "::1" || remote == "0:0:0:0:0:0:0:1") {
+            val cf = headers["cf-connecting-ip"]?.trim()?.takeIf { it.isNotEmpty() }
+            if (cf != null) {
+                return cf
+            }
+            val forwarded = headers["x-forwarded-for"]?.substringBefore(',')?.trim()?.takeIf { it.isNotEmpty() }
+            if (forwarded != null) {
+                return forwarded
+            }
+        }
+        return remote
+    }
+
+    private fun isHttps(request: HttpRequest): Boolean {
+        return request.headers["x-forwarded-proto"]?.contains("https", ignoreCase = true) == true
+    }
+
+    private fun isCrossSite(request: HttpRequest): Boolean {
+        val fetchSite = request.headers["sec-fetch-site"]?.trim()?.lowercase()
+        if (fetchSite == "cross-site") {
+            return true
+        }
+        val origin = request.headers["origin"]?.trim() ?: return false
+        if (origin == "null") {
+            return true
+        }
+        val host = request.headers["host"]?.trim()?.lowercase() ?: return false
+        val originHost = try {
+            val uri = URI(origin)
+            val parsedHost = uri.host?.lowercase() ?: return true
+            val defaultPort = (uri.scheme.equals("https", ignoreCase = true) && uri.port == 443) ||
+                (uri.scheme.equals("http", ignoreCase = true) && uri.port == 80)
+            if (uri.port > 0 && !defaultPort) "$parsedHost:${uri.port}" else parsedHost
+        } catch (_: Exception) {
+            return true
+        }
+        return originHost != host
+    }
+
+    private fun listingHeaders(options: ListingOptions, secure: Boolean): List<Pair<String, String>> {
+        val suffix = if (secure) "; Secure" else ""
+        val cookie = "${Listing.COOKIE}=${Listing.encodeCookie(options)}; Path=/; HttpOnly; SameSite=Lax$suffix"
         return htmlHeaders() + ("Set-Cookie" to cookie)
     }
 

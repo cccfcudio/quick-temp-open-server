@@ -131,6 +131,7 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setUsername(value: String) {
         prefs.setUsername(value)
+        ShareHub.invalidateSessions()
     }
 
     fun setPassword(value: String) {
@@ -140,6 +141,7 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         prefs.setPassword(value)
+        ShareHub.invalidateSessions()
     }
 
     fun setPort(text: String) {
@@ -149,6 +151,7 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
 
     fun generatePassword() {
         prefs.setPassword(PasswordGenerator.generate())
+        ShareHub.invalidateSessions()
     }
 
     fun addTree(uri: Uri, result: Intent?) {

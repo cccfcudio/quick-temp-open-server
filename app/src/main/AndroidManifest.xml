@@ -12,7 +12,7 @@
 
     <application
         android:name=".OpenShelfApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"

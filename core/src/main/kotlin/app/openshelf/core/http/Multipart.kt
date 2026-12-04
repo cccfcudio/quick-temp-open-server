@@ -4,13 +4,18 @@ import app.openshelf.core.store.Paths
 import app.openshelf.core.store.StoreException
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.io.RandomAccessFile
 
 internal data class UploadedPart(
     val field: String,
     val filename: String,
-    val file: File,
-)
+    private val spool: File,
+    val start: Long,
+    val end: Long,
+) {
+    fun openStream(): InputStream = BoundedFileInputStream(spool, start, end)
+}
 
 internal data class ParsedForm(
     val fields: Map<String, String>,
@@ -22,7 +27,7 @@ internal fun spoolBody(request: HttpRequest, maxBytes: Long): File {
     var written = 0L
     try {
         file.outputStream().use { output ->
-            val buffer = ByteArray(8192)
+            val buffer = ByteArray(32 * 1024)
             while (true) {
                 val count = request.body.read(buffer)
                 if (count < 0) {
@@ -47,56 +52,95 @@ internal fun parseMultipart(spool: File, contentType: String): ParsedForm {
     val startToken = "--$boundary".toByteArray(Charsets.ISO_8859_1)
     val delimiter = "\r\n--$boundary".toByteArray(Charsets.ISO_8859_1)
     val files = ArrayList<UploadedPart>()
-    try {
-        RandomAccessFile(spool, "r").use { file ->
-            val length = file.length()
-            var position = indexOf(file, startToken, 0L, length)
-            if (position < 0L) {
+    RandomAccessFile(spool, "r").use { file ->
+        val length = file.length()
+        var position = indexOf(file, startToken, 0L, length)
+        if (position < 0L) {
+            throw StoreException(400, "上載格式唔啱")
+        }
+        position += startToken.size
+        val fields = LinkedHashMap<String, String>()
+        while (true) {
+            val marker = peek(file, position, 2)
+            if (marker.startsWith("--")) {
+                break
+            }
+            position += when {
+                marker == "\r\n" -> 2
+                marker.startsWith("\n") -> 1
+                else -> throw StoreException(400, "上載格式唔啱")
+            }
+            val (headers, afterHeaders) = readPartHeaders(file, position)
+            position = afterHeaders
+            val next = indexOf(file, delimiter, position, length)
+            if (next < 0L) {
                 throw StoreException(400, "上載格式唔啱")
             }
-            position += startToken.size
-            val fields = LinkedHashMap<String, String>()
-            while (true) {
-                val marker = peek(file, position, 2)
-                if (marker.startsWith("--")) {
-                    break
-                }
-                position += when {
-                    marker == "\r\n" -> 2
-                    marker.startsWith("\n") -> 1
-                    else -> throw StoreException(400, "上載格式唔啱")
-                }
-                val (headers, afterHeaders) = readPartHeaders(file, position)
-                position = afterHeaders
-                val next = indexOf(file, delimiter, position, length)
-                if (next < 0L) {
-                    throw StoreException(400, "上載格式唔啱")
-                }
-                val (name, filename) = dispositionParts(headers["content-disposition"] ?: "")
-                if (filename != null) {
+            val (name, filename) = dispositionParts(headers["content-disposition"] ?: "")
+            if (filename != null) {
+                if (filename.isNotEmpty()) {
                     val safe = Paths.safeFileName(filename) ?: throw StoreException(400, "檔案名稱唔合法")
-                    val part = File.createTempFile("openshelf-part-", ".bin")
-                    copyRange(file, position, next, part)
-                    files.add(UploadedPart(name, safe, part))
-                } else if (name.isNotEmpty()) {
-                    val size = next - position
-                    if (size > 1_048_576L) {
-                        throw StoreException(413, "欄位太大")
-                    }
-                    val bytes = ByteArray(size.toInt())
-                    file.seek(position)
-                    if (bytes.isNotEmpty()) {
-                        file.readFully(bytes)
-                    }
-                    fields[name] = bytes.toString(Charsets.UTF_8)
+                    files.add(UploadedPart(name, safe, spool, position, next))
                 }
-                position = next + delimiter.size
+            } else if (name.isNotEmpty()) {
+                val size = next - position
+                if (size > 1_048_576L) {
+                    throw StoreException(413, "欄位太大")
+                }
+                val bytes = ByteArray(size.toInt())
+                file.seek(position)
+                if (bytes.isNotEmpty()) {
+                    file.readFully(bytes)
+                }
+                fields[name] = bytes.toString(Charsets.UTF_8)
             }
-            return ParsedForm(fields, files)
+            position = next + delimiter.size
         }
-    } catch (error: Exception) {
-        files.forEach { it.file.delete() }
-        throw error
+        return ParsedForm(fields, files)
+    }
+}
+
+private class BoundedFileInputStream(
+    spool: File,
+    start: Long,
+    end: Long,
+) : InputStream() {
+    private val raf = RandomAccessFile(spool, "r")
+    private var remaining: Long = (end - start).coerceAtLeast(0L)
+
+    init {
+        try {
+            raf.seek(start)
+        } catch (error: Exception) {
+            raf.close()
+            throw error
+        }
+    }
+
+    override fun read(): Int {
+        if (remaining <= 0L) {
+            return -1
+        }
+        val value = raf.read()
+        if (value >= 0) {
+            remaining -= 1
+        }
+        return value
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (remaining <= 0L) {
+            return -1
+        }
+        val count = raf.read(buffer, offset, minOf(length.toLong(), remaining).toInt())
+        if (count > 0) {
+            remaining -= count
+        }
+        return count
+    }
+
+    override fun close() {
+        raf.close()
     }
 }
 
@@ -211,22 +255,6 @@ private fun peek(file: RandomAccessFile, position: Long, count: Int): String {
         return ""
     }
     return String(buffer, 0, read, Charsets.ISO_8859_1)
-}
-
-private fun copyRange(file: RandomAccessFile, start: Long, end: Long, destination: File) {
-    file.seek(start)
-    destination.outputStream().use { output ->
-        val buffer = ByteArray(8192)
-        var left = end - start
-        while (left > 0L) {
-            val count = file.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
-            if (count < 0) {
-                break
-            }
-            output.write(buffer, 0, count)
-            left -= count
-        }
-    }
 }
 
 private fun indexOf(file: RandomAccessFile, pattern: ByteArray, start: Long, end: Long): Long {

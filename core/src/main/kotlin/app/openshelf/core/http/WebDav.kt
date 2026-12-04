@@ -5,8 +5,75 @@ import app.openshelf.core.store.Paths
 import app.openshelf.core.store.StoreException
 import app.openshelf.core.text.TextFormat
 import java.net.URI
+import java.util.UUID
 
-internal fun handleWebDav(reply: HttpReply, request: HttpRequest, store: FileStore) {
+internal data class DavLock(
+    val token: String,
+    val path: String,
+    val depth: String,
+    val timeoutSeconds: Int,
+    val expiresAtMs: Long,
+)
+
+internal class DavLockManager(
+    private val maxLocks: Int = 512,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private val locks = LinkedHashMap<String, DavLock>()
+
+    @Synchronized
+    fun acquire(path: String, depth: String, timeoutSeconds: Int): DavLock {
+        val now = clock()
+        pruneLocked(now)
+        val clamped = timeoutSeconds.coerceIn(60, 7200)
+        val token = "opaquelocktoken:${UUID.randomUUID()}"
+        val lock = DavLock(token, path, depth, clamped, now + clamped * 1000L)
+        locks[token] = lock
+        enforceCapLocked()
+        return lock
+    }
+
+    @Synchronized
+    fun refresh(token: String, timeoutSeconds: Int): DavLock? {
+        val now = clock()
+        pruneLocked(now)
+        val existing = locks[token] ?: return null
+        val clamped = timeoutSeconds.coerceIn(60, 7200)
+        val updated = existing.copy(timeoutSeconds = clamped, expiresAtMs = now + clamped * 1000L)
+        locks[token] = updated
+        return updated
+    }
+
+    @Synchronized
+    fun unlock(token: String): Boolean {
+        pruneLocked(clock())
+        return locks.remove(token) != null
+    }
+
+    private fun pruneLocked(now: Long) {
+        val iterator = locks.entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().value.expiresAtMs <= now) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun enforceCapLocked() {
+        val iterator = locks.entries.iterator()
+        while (locks.size > maxLocks && iterator.hasNext()) {
+            iterator.next()
+            iterator.remove()
+        }
+    }
+}
+
+internal fun handleWebDav(
+    reply: HttpReply,
+    request: HttpRequest,
+    store: FileStore,
+    locks: DavLockManager = DavLockManager(),
+) {
     if (request.method == "OPTIONS") {
         reply.send(200, ByteArray(0), TEXT, davHeaders())
         return
@@ -30,6 +97,18 @@ internal fun handleWebDav(reply: HttpReply, request: HttpRequest, store: FileSto
         "MOVE" -> {
             discard(request)
             move(reply, request, store, location)
+        }
+        "COPY" -> {
+            discard(request)
+            copy(reply, request, store, location)
+        }
+        "LOCK" -> {
+            discard(request)
+            lock(reply, request, location, locks)
+        }
+        "UNLOCK" -> {
+            discard(request)
+            unlock(reply, request, locks)
         }
         else -> reply.send(405, "方法唔支援".toByteArray(Charsets.UTF_8), TEXT, davHeaders())
     }
@@ -94,6 +173,7 @@ private fun appendEntry(
         xml.append("<d:resourcetype/>")
         xml.append("<d:getcontentlength>").append(size).append("</d:getcontentlength>")
         xml.append("<d:getcontenttype>").append(xmlEsc(mimeFor(name))).append("</d:getcontenttype>")
+        xml.append("<d:getetag>&quot;").append(modified).append('-').append(size).append("&quot;</d:getetag>")
     }
     if (modified > 0L) {
         xml.append("<d:getlastmodified>").append(xmlEsc(TextFormat.httpDate(modified))).append("</d:getlastmodified>")
@@ -111,14 +191,28 @@ private fun get(reply: HttpReply, request: HttpRequest, store: FileStore, locati
         throw StoreException(405, "請用 PROPFIND")
     }
     val head = request.method == "HEAD"
-    store.openRead(mount, relative).use { input ->
-        reply.deliverStream(
-            input,
-            mimeFor(stat.name),
-            davHeaders() + ("Content-Disposition" to contentDisposition(stat.name, download = false)),
-            headOnly = head,
-            declaredLength = stat.size,
-        )
+    val extra = davHeaders() + ("Content-Disposition" to contentDisposition(stat.name, download = false))
+    val seekable = store.openSeekable(mount, relative)
+    if (seekable != null) {
+        seekable.use { content ->
+            reply.sendSeekable(
+                content = content,
+                contentType = mimeFor(stat.name),
+                extra = extra,
+                headOnly = head,
+                rangeHeader = request.headers["range"],
+            )
+        }
+    } else {
+        store.openRead(mount, relative).use { input ->
+            reply.deliverStream(
+                input,
+                mimeFor(stat.name),
+                extra,
+                headOnly = head,
+                declaredLength = stat.size,
+            )
+        }
     }
 }
 
@@ -167,6 +261,91 @@ private fun move(
     reply.send(201, ByteArray(0), TEXT, davHeaders())
 }
 
+private fun copy(
+    reply: HttpReply,
+    request: HttpRequest,
+    store: FileStore,
+    location: Pair<String, String>?,
+) {
+    if (location == null || location.second.isEmpty()) {
+        throw StoreException(400, "路徑唔合法")
+    }
+    val header = request.headers["destination"] ?: throw StoreException(400, "缺少 Destination")
+    val rawPath = destinationPath(header) ?: throw StoreException(400, "Destination 唔合法")
+    val decoded = Paths.decodeRequestTarget(rawPath) ?: throw StoreException(400, "路徑唔合法")
+    val target = Paths.splitMountPath(decoded.first, "/dav/") ?: throw StoreException(400, "路徑唔合法")
+    if (target.first != location.first) {
+        throw StoreException(403, "只可以喺同一個掛載入面複製")
+    }
+    val overwrite = !request.headers["overwrite"].equals("F", ignoreCase = true)
+    val existed = store.stat(target.first, target.second) != null
+    store.copy(location.first, location.second, target.second, overwrite)
+    reply.send(if (existed) 204 else 201, ByteArray(0), TEXT, davHeaders())
+}
+
+private fun lock(
+    reply: HttpReply,
+    request: HttpRequest,
+    location: Pair<String, String>?,
+    locks: DavLockManager,
+) {
+    if (location == null) {
+        throw StoreException(400, "路徑唔合法")
+    }
+    val timeoutSeconds = parseDavTimeout(request.headers["timeout"])
+    val depth = when (request.headers["depth"]?.trim()?.lowercase()) {
+        "0" -> "0"
+        else -> "infinity"
+    }
+    val existingToken = extractLockToken(request.headers["if"])
+    val active = if (existingToken != null) {
+        locks.refresh(existingToken, timeoutSeconds) ?: locks.acquire(request.path, depth, timeoutSeconds)
+    } else {
+        locks.acquire(request.path, depth, timeoutSeconds)
+    }
+    val xml = buildString {
+        append("""<?xml version="1.0" encoding="utf-8"?>""")
+        append("""<d:prop xmlns:d="DAV:"><d:lockdiscovery><d:activelock>""")
+        append("""<d:locktype><d:write/></d:locktype>""")
+        append("""<d:lockscope><d:exclusive/></d:lockscope>""")
+        append("<d:depth>").append(xmlEsc(active.depth)).append("</d:depth>")
+        append("<d:timeout>Second-").append(active.timeoutSeconds).append("</d:timeout>")
+        append("<d:locktoken><d:href>").append(xmlEsc(active.token)).append("</d:href></d:locktoken>")
+        append("<d:lockroot><d:href>").append(xmlEsc(active.path)).append("</d:href></d:lockroot>")
+        append("""</d:activelock></d:lockdiscovery></d:prop>""")
+    }
+    reply.send(
+        200,
+        xml.toByteArray(Charsets.UTF_8),
+        "application/xml; charset=utf-8",
+        davHeaders() + ("Lock-Token" to "<${active.token}>"),
+    )
+}
+
+private fun unlock(
+    reply: HttpReply,
+    request: HttpRequest,
+    locks: DavLockManager,
+) {
+    val token = extractLockToken(request.headers["lock-token"])
+    if (token != null) {
+        locks.unlock(token)
+    }
+    reply.send(204, ByteArray(0), TEXT, davHeaders())
+}
+
+private fun parseDavTimeout(header: String?): Int {
+    val raw = header ?: return 1800
+    val match = Regex("""Second-(\d+)""", RegexOption.IGNORE_CASE).find(raw) ?: return 1800
+    return match.groupValues[1].toIntOrNull() ?: 1800
+}
+
+private fun extractLockToken(header: String?): String? {
+    val raw = header ?: return null
+    val match = Regex("""opaquelocktoken:[A-Za-z0-9._-]+""").find(raw)
+    return match?.value
+}
+
 private fun destinationPath(header: String): String? {
     val raw = header.trim()
     return when {
@@ -196,8 +375,8 @@ private fun discard(request: HttpRequest) {
 
 private fun davHeaders(): List<Pair<String, String>> {
     return listOf(
-        "DAV" to "1",
-        "Allow" to "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE",
+        "DAV" to "1, 2",
+        "Allow" to "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, COPY, LOCK, UNLOCK",
         "MS-Author-Via" to "DAV",
     )
 }

@@ -9,6 +9,9 @@ import app.openshelf.OpenShelfApp
 import app.openshelf.R
 import app.openshelf.core.auth.PasswordGenerator
 import app.openshelf.core.http.ShareHttpServer
+import app.openshelf.core.tunnel.HealthVerdict
+import app.openshelf.core.tunnel.TunnelHealth
+import app.openshelf.core.tunnel.TunnelHealthTracker
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -55,6 +58,8 @@ object ShareHub {
     /** True once Try Cloudflare was started for this server session. */
     private var tunnelOwnsSession = false
     private var healthGeneration = 0
+    private var autoRestartAttempts = 0
+    private val healthTracker = TunnelHealthTracker(MAX_CONSECUTIVE_FAILURES)
     private val healthExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "openshelf-tunnel-health").apply { isDaemon = true }
     }
@@ -70,6 +75,12 @@ object ShareHub {
         listener = callback
     }
 
+    fun invalidateSessions() {
+        synchronized(this) {
+            server?.invalidateSessions()
+        }
+    }
+
     fun ensureServer(): String? = synchronized(this) { ensureServerUnlocked() }
 
     fun refreshLan() {
@@ -82,7 +93,11 @@ object ShareHub {
     }
 
     fun startTunnel() {
-        val origin = synchronized(this) {
+        startTunnelInternal(isAutoRestart = false)
+    }
+
+    private fun startTunnelInternal(isAutoRestart: Boolean) {
+        val launchInfo = synchronized(this) {
             if (prefs.currentPassword().isEmpty()) {
                 prefs.setPassword(PasswordGenerator.generate())
             }
@@ -90,9 +105,12 @@ object ShareHub {
             if (failure != null) {
                 return
             }
-            when (stateFlow.value.tunnelPhase) {
-                TunnelPhase.Starting, TunnelPhase.Up, is TunnelPhase.Unreachable -> return
-                TunnelPhase.Idle, TunnelPhase.BinaryMissing, is TunnelPhase.Failed -> Unit
+            if (!isAutoRestart) {
+                when (stateFlow.value.tunnelPhase) {
+                    TunnelPhase.Starting, TunnelPhase.Up, is TunnelPhase.Unreachable -> return
+                    TunnelPhase.Idle, TunnelPhase.BinaryMissing, is TunnelPhase.Failed -> Unit
+                }
+                autoRestartAttempts = 0
             }
             if (CloudflaredRunner.binaryFile(app) == null) {
                 publish(stateFlow.value.copy(tunnelPhase = TunnelPhase.BinaryMissing, publicUrl = null))
@@ -100,25 +118,47 @@ object ShareHub {
             }
             stopTunnelRequested = false
             tunnelOwnsSession = true
+            healthGeneration += 1
+            healthTracker.reset()
             prefs.setTunnelWanted(true)
+            val generation = healthGeneration
+            val previousRunner = runner
+            runner = null
             publish(
                 stateFlow.value.copy(
                     tunnelPhase = TunnelPhase.Starting,
                     publicUrl = null,
-                    tunnelLog = "",
+                    tunnelLog = if (isAutoRestart) stateFlow.value.tunnelLog else "",
                     error = null,
                 ),
             )
-            "http://127.0.0.1:${server?.port ?: return}"
+            val port = server?.port ?: return
+            Triple("http://127.0.0.1:$port", generation, previousRunner)
         }
+        val (origin, generation, previousRunner) = launchInfo
+        previousRunner?.stop()
+        val dnsServers = NetInfo.dnsServers(app)
         val cloudflared = CloudflaredRunner(app)
         synchronized(this) {
+            if (generation != healthGeneration || stopTunnelRequested) {
+                return
+            }
             runner = cloudflared
+            scheduleStartupTimeoutLocked(generation)
         }
         try {
-            cloudflared.start(origin, ::onLog, ::onUrl, ::onExit)
+            cloudflared.start(
+                originUrl = origin,
+                dnsServers = dnsServers,
+                onLog = { line -> onLog(generation, line) },
+                onUrl = { url -> onUrl(generation, url) },
+                onExit = { code -> onExit(generation, code) },
+            )
         } catch (error: IOException) {
             synchronized(this) {
+                if (generation != healthGeneration) {
+                    return
+                }
                 runner = null
                 publish(
                     stateFlow.value.copy(
@@ -139,6 +179,8 @@ object ShareHub {
         val current = synchronized(this) {
             stopTunnelRequested = true
             healthGeneration += 1
+            healthTracker.reset()
+            autoRestartAttempts = 0
             prefs.setTunnelWanted(false)
             val running = runner
             runner = null
@@ -153,6 +195,10 @@ object ShareHub {
     }
 
     fun releaseForRestart() {
+        val alreadyStopped = synchronized(this) { server == null && runner == null }
+        if (alreadyStopped) {
+            return
+        }
         release(clearWanted = false)
     }
 
@@ -160,6 +206,8 @@ object ShareHub {
         val current = synchronized(this) {
             stopTunnelRequested = true
             healthGeneration += 1
+            healthTracker.reset()
+            autoRestartAttempts = 0
             tunnelOwnsSession = false
             if (clearWanted) {
                 prefs.setTunnelWanted(false)
@@ -175,7 +223,56 @@ object ShareHub {
         current?.stop()
     }
 
-    /** Cloudflare died or became unreachable after a CF-bound session → stop everything. */
+    /**
+     * Try auto-restarting cloudflared up to MAX_AUTO_RESTARTS times before tearing
+     * down the session, so brief mobile network drops recover seamlessly.
+     */
+    private fun handleFatalTunnelFailure(generation: Int, reason: String) {
+        val reconnect = synchronized(this) {
+            if (generation != healthGeneration || stopTunnelRequested) {
+                return
+            }
+            if (server != null && autoRestartAttempts < MAX_AUTO_RESTARTS) {
+                autoRestartAttempts += 1
+                val attempt = autoRestartAttempts
+                healthGeneration += 1
+                val nextGen = healthGeneration
+                val running = runner
+                runner = null
+                publish(
+                    stateFlow.value.copy(
+                        tunnelPhase = TunnelPhase.Unreachable(
+                            app.getString(R.string.tunnel_reconnecting, attempt, MAX_AUTO_RESTARTS),
+                        ),
+                    ),
+                )
+                Pair(running, nextGen)
+            } else {
+                null
+            }
+        }
+        if (reconnect != null) {
+            val (oldRunner, nextGen) = reconnect
+            healthExecutor.execute {
+                oldRunner?.stop()
+                main.postDelayed(
+                    {
+                        val shouldRestart = synchronized(this) {
+                            nextGen == healthGeneration && !stopTunnelRequested && server != null
+                        }
+                        if (shouldRestart) {
+                            startTunnelInternal(isAutoRestart = true)
+                        }
+                    },
+                    AUTO_RESTART_DELAY_MS,
+                )
+            }
+            return
+        }
+        stopBoundSession(reason)
+    }
+
+    /** Cloudflare died or stayed unreachable after retries → stop everything. */
     private fun stopBoundSession(reason: String) {
         val bound = synchronized(this) { tunnelOwnsSession }
         if (bound) {
@@ -184,15 +281,18 @@ object ShareHub {
                 error = app.getString(R.string.tunnel_stopped_all, reason),
             )
         } else {
-            synchronized(this) {
+            val oldRunner = synchronized(this) {
                 healthGeneration += 1
+                val running = runner
                 runner = null
                 publish(
                     stateFlow.value.copy(
                         tunnelPhase = TunnelPhase.Failed(reason),
                     ),
                 )
+                running
             }
+            oldRunner?.stop()
         }
     }
 
@@ -229,9 +329,9 @@ object ShareHub {
         return null
     }
 
-    private fun onLog(line: String) {
+    private fun onLog(generation: Int, line: String) {
         synchronized(this) {
-            if (stopTunnelRequested) {
+            if (generation != healthGeneration || stopTunnelRequested) {
                 return
             }
             val url = stateFlow.value.publicUrl
@@ -240,27 +340,44 @@ object ShareHub {
         }
     }
 
-    private fun onUrl(url: String) {
+    private fun onUrl(generation: Int, url: String) {
         synchronized(this) {
-            if (stopTunnelRequested) {
+            if (generation != healthGeneration || stopTunnelRequested) {
                 return
             }
+            healthTracker.reset()
+            autoRestartAttempts = 0
             publish(stateFlow.value.copy(tunnelPhase = TunnelPhase.Up, publicUrl = url, error = null))
-            scheduleHealthCheckLocked(delayMs = HEALTH_INTERVAL_MS)
+            scheduleHealthCheckLocked(generation = generation, delayMs = HEALTH_INTERVAL_MS)
         }
     }
 
-    private fun onExit(code: Int) {
+    private fun onExit(generation: Int, code: Int) {
         synchronized(this) {
-            if (stopTunnelRequested) {
+            if (generation != healthGeneration || stopTunnelRequested) {
                 return
             }
         }
-        stopBoundSession(app.getString(R.string.tunnel_exit, code))
+        handleFatalTunnelFailure(generation, app.getString(R.string.tunnel_exit, code))
     }
 
-    private fun scheduleHealthCheckLocked(delayMs: Long) {
-        val generation = healthGeneration
+    private fun scheduleStartupTimeoutLocked(generation: Int) {
+        main.postDelayed(
+            {
+                val timedOut = synchronized(this) {
+                    generation == healthGeneration &&
+                        !stopTunnelRequested &&
+                        stateFlow.value.tunnelPhase is TunnelPhase.Starting
+                }
+                if (timedOut) {
+                    handleFatalTunnelFailure(generation, app.getString(R.string.tunnel_startup_timeout))
+                }
+            },
+            STARTUP_TIMEOUT_MS,
+        )
+    }
+
+    private fun scheduleHealthCheckLocked(generation: Int, delayMs: Long) {
         main.postDelayed({ runHealthCheck(generation) }, delayMs)
     }
 
@@ -279,23 +396,37 @@ object ShareHub {
         }
         healthExecutor.execute {
             val (url, processAlive, gen) = snapshot
-            val reason = when {
-                !processAlive -> app.getString(R.string.tunnel_health_process_dead)
-                !probePublicUrl(url) -> app.getString(R.string.tunnel_health_http_fail)
-                else -> null
+            if (!processAlive) {
+                handleFatalTunnelFailure(gen, app.getString(R.string.tunnel_health_process_dead))
+                return@execute
             }
-            if (reason != null) {
-                val stillActive = synchronized(this) {
-                    gen == healthGeneration &&
-                        !stopTunnelRequested &&
-                        (stateFlow.value.tunnelPhase is TunnelPhase.Up ||
-                            stateFlow.value.tunnelPhase is TunnelPhase.Unreachable)
+            val healthy = probeHealthz(url)
+            if (!healthy) {
+                val verdict = healthTracker.recordFailure()
+                if (verdict == HealthVerdict.FAILED) {
+                    handleFatalTunnelFailure(gen, app.getString(R.string.tunnel_health_http_fail))
+                    return@execute
                 }
-                if (stillActive) {
-                    stopBoundSession(reason)
+                synchronized(this) {
+                    if (gen != healthGeneration || stopTunnelRequested) {
+                        return@synchronized
+                    }
+                    val phase = stateFlow.value.tunnelPhase
+                    if (phase !is TunnelPhase.Up && phase !is TunnelPhase.Unreachable) {
+                        return@synchronized
+                    }
+                    publish(
+                        stateFlow.value.copy(
+                            tunnelPhase = TunnelPhase.Unreachable(
+                                app.getString(R.string.tunnel_retrying, healthTracker.failures(), MAX_CONSECUTIVE_FAILURES),
+                            ),
+                        ),
+                    )
+                    scheduleHealthCheckLocked(generation = gen, delayMs = HEALTH_RETRY_MS)
                 }
                 return@execute
             }
+            healthTracker.recordSuccess()
             synchronized(this) {
                 if (gen != healthGeneration || stopTunnelRequested) {
                     return@synchronized
@@ -312,37 +443,36 @@ object ShareHub {
                         ),
                     )
                 }
-                scheduleHealthCheckLocked(HEALTH_INTERVAL_MS)
+                scheduleHealthCheckLocked(generation = gen, delayMs = HEALTH_INTERVAL_MS)
             }
         }
     }
 
-    private fun probePublicUrl(publicUrl: String): Boolean {
-        val base = publicUrl.trimEnd('/')
-        val targets = listOf("$base/healthz", base)
-        for (target in targets) {
-            var connection: HttpURLConnection? = null
-            try {
-                connection = (URL(target).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = HEALTH_TIMEOUT_MS
-                    readTimeout = HEALTH_TIMEOUT_MS
-                    requestMethod = "GET"
-                    instanceFollowRedirects = true
-                    useCaches = false
-                }
-                val code = connection.responseCode
-                // Any HTTP response means the Quick Tunnel edge still reaches us
-                // (401/302/404 still prove reachability; only I/O failure means dead).
-                if (code in 100..599) {
-                    return true
-                }
-            } catch (error: Exception) {
-                android.util.Log.i(TAG, "tunnel probe fail $target: ${error.message}")
-            } finally {
-                connection?.disconnect()
+    private fun probeHealthz(publicUrl: String): Boolean {
+        val target = publicUrl.trimEnd('/') + "/healthz"
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(target).openConnection() as HttpURLConnection).apply {
+                connectTimeout = HEALTH_TIMEOUT_MS
+                readTimeout = HEALTH_TIMEOUT_MS
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                useCaches = false
             }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.use { input ->
+                val buf = ByteArray(256)
+                val read = input.read(buf)
+                if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
+            } ?: ""
+            TunnelHealth.isHealthyHealthz(code, body)
+        } catch (error: Exception) {
+            android.util.Log.i(TAG, "tunnel probe fail $target: ${error.message}")
+            false
+        } finally {
+            connection?.disconnect()
         }
-        return false
     }
 
     private fun publish(next: ShareUiState) {
@@ -404,6 +534,11 @@ object ShareHub {
     }
 
     private const val TAG = "QuickTemp"
+    private const val STARTUP_TIMEOUT_MS = 30_000L
     private const val HEALTH_INTERVAL_MS = 60_000L
+    private const val HEALTH_RETRY_MS = 15_000L
     private const val HEALTH_TIMEOUT_MS = 12_000
+    private const val MAX_CONSECUTIVE_FAILURES = 3
+    private const val MAX_AUTO_RESTARTS = 2
+    private const val AUTO_RESTART_DELAY_MS = 5_000L
 }
