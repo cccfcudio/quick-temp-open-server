@@ -106,6 +106,8 @@ gradlew.bat :app:assembleDebug
 
 輸出：`app/build/outputs/apk/debug/quick-temp-open-server-<版本>-debug.apk`。可以再複製去 `artifacts/`（呢個目錄入面嘅 APK 唔入 git）。
 
+GitHub Release 用同一張側載憑證，指紋喺 `app/sideload-cert.sha256`。私鑰唔入 git。Actions 有 `OPENSHELF_KEYSTORE_B64`、`OPENSHELF_KEYSTORE_PASSWORD`、`OPENSHELF_KEY_ALIAS`、`OPENSHELF_KEY_PASSWORD` 時，`assembleDebug` 會用呢張憑證簽名，並核對指紋。本機可以設 `OPENSHELF_KEYSTORE` 同 `OPENSHELF_KEYSTORE_PASSWORD`。冇呢啲變數時仍然可以打包，但用嘅係部機自己嘅 debug 憑證，唔好發佈去 Release。Cloudflare 回 HTTP 429 時，App 會保持本機伺服器，並等一段時間先再向 Tunnelstore 申請新隧道。
+
 `./gradlew :app:assembleDebug` 會喺打包前自動執行 `ensureCloudflared`（缺少 `libcloudflared.so` 時會跑 `scripts/build-cloudflared-android.sh`）。**GitHub Release 嘅 APK 必須包含 cloudflared**，否則 Try Cloudflare 會顯示「找不到 cloudflared」。
 
 單元測試同本機試伺服器唔使 Android SDK：

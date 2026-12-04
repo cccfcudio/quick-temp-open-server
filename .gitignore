@@ -16,3 +16,9 @@ app/src/main/assets/cloudflared-build.txt
 # Debug APK is copied to artifacts/ for the drop, not kept in git.
 artifacts/*.apk
 releases/
+
+# Sideload signing key. The certificate fingerprint is app/sideload-cert.sha256.
+# The private key stays outside git (GitHub Actions secrets or a local file).
+*.jks
+*.keystore
+sideload.password

@@ -75,6 +75,17 @@ class ShelfPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_TUNNEL, wanted).apply()
     }
 
+    fun tunnelCooldownUntil(): Long = prefs.getLong(KEY_TUNNEL_COOLDOWN_UNTIL, 0L)
+
+    fun tunnelCooldownStrikes(): Int = prefs.getInt(KEY_TUNNEL_COOLDOWN_STRIKES, 0)
+
+    fun setTunnelCooldown(untilEpochMs: Long, strikes: Int) {
+        prefs.edit()
+            .putLong(KEY_TUNNEL_COOLDOWN_UNTIL, untilEpochMs.coerceAtLeast(0L))
+            .putInt(KEY_TUNNEL_COOLDOWN_STRIKES, strikes.coerceAtLeast(0))
+            .apply()
+    }
+
     fun add(mount: StoredMount) {
         val next = currentMounts().filterNot { it.id == mount.id || it.location == mount.location } + mount
         writeMounts(next)
@@ -178,6 +189,8 @@ class ShelfPrefs(context: Context) {
         const val KEY_PASSWORD = "password"
         const val KEY_PORT = "port"
         const val KEY_TUNNEL = "tunnel_wanted"
+        const val KEY_TUNNEL_COOLDOWN_UNTIL = "tunnel_cooldown_until"
+        const val KEY_TUNNEL_COOLDOWN_STRIKES = "tunnel_cooldown_strikes"
         const val KEY_SORT = "list_sort"
         const val KEY_ORDER = "list_order"
         const val KEY_KIND = "list_kind"

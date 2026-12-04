@@ -25,7 +25,47 @@ jobs:
         run: ./gradlew :core:test --stacktrace
 
       - name: Assemble debug APK (builds cloudflared if needed)
-        run: ./gradlew :app:assembleDebug --stacktrace
+        env:
+          OPENSHELF_KEYSTORE_B64: ${{ secrets.OPENSHELF_KEYSTORE_B64 }}
+          OPENSHELF_KEYSTORE_PASSWORD: ${{ secrets.OPENSHELF_KEYSTORE_PASSWORD }}
+          OPENSHELF_KEY_ALIAS: ${{ secrets.OPENSHELF_KEY_ALIAS }}
+          OPENSHELF_KEY_PASSWORD: ${{ secrets.OPENSHELF_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${OPENSHELF_KEYSTORE_B64}" ] && [ -n "${OPENSHELF_KEYSTORE_PASSWORD}" ]; then
+            printf '%s' "${OPENSHELF_KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/sideload.jks"
+            export OPENSHELF_KEYSTORE="${RUNNER_TEMP}/sideload.jks"
+            export OPENSHELF_REQUIRE_SIDELOAD=1
+            if [ -z "${OPENSHELF_KEY_ALIAS}" ]; then
+              export OPENSHELF_KEY_ALIAS=quicktemp
+            fi
+            if [ -z "${OPENSHELF_KEY_PASSWORD}" ]; then
+              export OPENSHELF_KEY_PASSWORD="${OPENSHELF_KEYSTORE_PASSWORD}"
+            fi
+          else
+            echo "Sideload signing secret is not set. This CI APK uses the runner debug key and must not be published."
+          fi
+          ./gradlew :app:assembleDebug --stacktrace
+          if [ -n "${OPENSHELF_KEYSTORE:-}" ]; then
+            APK="$(ls app/build/outputs/apk/debug/*.apk | head -1)"
+            APKSIGNER=""
+            for root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME}/Android/Sdk"; do
+              if [ -n "${root}" ] && [ -d "${root}" ]; then
+                APKSIGNER="$(find "${root}" -name apksigner -type f | head -1)"
+                if [ -n "${APKSIGNER}" ]; then
+                  break
+                fi
+              fi
+            done
+            if [ -z "${APKSIGNER}" ]; then
+              echo "apksigner not found" >&2
+              exit 1
+            fi
+            DIGEST="$("${APKSIGNER}" verify --print-certs "${APK}" | sed -n 's/.*SHA-256 digest: //p' | head -1 | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+            EXPECTED="$(tr -d '[:space:]' < app/sideload-cert.sha256 | tr '[:upper:]' '[:lower:]')"
+            echo "sideload cert ${DIGEST}"
+            test "${DIGEST}" = "${EXPECTED}"
+          fi
 
       - name: Verify cloudflared is packaged
         run: |

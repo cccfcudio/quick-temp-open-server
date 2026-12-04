@@ -85,6 +85,7 @@ sealed interface FailureEffect {
  */
 class TunnelSession(
     private val maxAutoRestarts: Int = 2,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     var serverRunning: Boolean = false
         private set
@@ -103,6 +104,10 @@ class TunnelSession(
     var log: String = ""
         private set
     var stopRequested: Boolean = false
+        private set
+    var rateLimitedUntilEpochMs: Long = 0L
+        private set
+    var rateLimitStrikes: Int = 0
         private set
 
     @Synchronized
@@ -131,7 +136,25 @@ class TunnelSession(
      * ignored because a tunnel is already starting or up, or the server is down.
      */
     @Synchronized
+    fun restoreRateLimit(untilEpochMs: Long, strikes: Int) {
+        rateLimitedUntilEpochMs = untilEpochMs.coerceAtLeast(0L)
+        rateLimitStrikes = strikes.coerceAtLeast(0)
+    }
+
+    @Synchronized
+    fun rateLimitRemainingMs(): Long {
+        val until = rateLimitedUntilEpochMs
+        if (until <= 0L) {
+            return 0L
+        }
+        return (until - clock()).coerceAtLeast(0L)
+    }
+
+    @Synchronized
     fun beginTunnel(autoRestart: Boolean): Int? {
+        if (rateLimitRemainingMs() > 0L) {
+            return null
+        }
         if (!serverRunning) {
             return null
         }
@@ -164,6 +187,9 @@ class TunnelSession(
         val cleaned = TunnelLogParser.clean(line).trimEnd()
         if (cleaned.isEmpty()) {
             return true
+        }
+        if (TunnelRateLimit.isProvisioningLimit(cleaned)) {
+            noteRateLimitLocked()
         }
         val next = if (log.isEmpty()) cleaned else "$log\n$cleaned"
         log = if (next.length > LOG_LIMIT) next.takeLast(LOG_LIMIT) else next
@@ -217,6 +243,8 @@ class TunnelSession(
         }
         reachedUp = true
         autoRestartAttempts = 0
+        rateLimitStrikes = 0
+        rateLimitedUntilEpochMs = 0L
         phase = TunnelRunPhase.UP
         return true
     }
@@ -309,6 +337,15 @@ class TunnelSession(
         phase = TunnelRunPhase.IDLE
         publicUrl = null
         log = ""
+    }
+
+    private fun noteRateLimitLocked() {
+        val delay = TunnelRateLimit.nextCooldownMs(rateLimitStrikes)
+        rateLimitStrikes += 1
+        val until = clock() + delay
+        if (until > rateLimitedUntilEpochMs) {
+            rateLimitedUntilEpochMs = until
+        }
     }
 
     private fun fail(): FailureEffect {

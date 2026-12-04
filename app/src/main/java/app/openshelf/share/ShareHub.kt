@@ -15,6 +15,7 @@ import app.openshelf.core.tunnel.EdgeIp
 import app.openshelf.core.tunnel.PublicHealthProbe
 import app.openshelf.core.tunnel.TunnelHealth
 import app.openshelf.core.tunnel.TunnelHealthTracker
+import app.openshelf.core.tunnel.TunnelRateLimit
 import app.openshelf.core.tunnel.TunnelRunPhase
 import app.openshelf.core.tunnel.TunnelSession
 import app.openshelf.core.tunnel.TunnelTiming
@@ -72,6 +73,7 @@ object ShareHub {
     fun attach(application: OpenShelfApp) {
         app = application.applicationContext
         prefs = application.prefs
+        session.restoreRateLimit(prefs.tunnelCooldownUntil(), prefs.tunnelCooldownStrikes())
     }
 
     fun setListener(callback: ((ShareUiState) -> Unit)?) {
@@ -106,6 +108,12 @@ object ShareHub {
             }
             val failure = ensureServerUnlocked()
             if (failure != null) {
+                return
+            }
+            val blockedFor = session.rateLimitRemainingMs()
+            if (blockedFor > 0L) {
+                prefs.setTunnelWanted(false)
+                publishRateLimitLocked(blockedFor)
                 return
             }
             if (!isAutoRestart && !session.canStartFresh()) {
@@ -258,6 +266,9 @@ object ShareHub {
             if (!session.appendLog(generation, line)) {
                 return
             }
+            if (TunnelRateLimit.isProvisioningLimit(line)) {
+                prefs.setTunnelCooldown(session.rateLimitedUntilEpochMs, session.rateLimitStrikes)
+            }
             publish(stateFlow.value.copy(tunnelLog = session.log, publicUrl = session.publicUrl))
         }
     }
@@ -282,7 +293,17 @@ object ShareHub {
 
     private fun onExit(generation: Int, code: Int) {
         val work = synchronized(this) {
-            captureFailure(generation, FailureKind.PROCESS_EXIT, app.getString(R.string.tunnel_exit, code))
+            val remaining = session.rateLimitRemainingMs()
+            if (remaining > 0L) {
+                captureFailure(
+                    generation,
+                    FailureKind.PROCESS_EXIT,
+                    app.getString(R.string.tunnel_rate_limited, cooldownSeconds(remaining)),
+                    standalone = true,
+                )
+            } else {
+                captureFailure(generation, FailureKind.PROCESS_EXIT, app.getString(R.string.tunnel_exit, code))
+            }
         }
         finishFailure(work)
     }
@@ -379,6 +400,7 @@ object ShareHub {
     private fun applyConfirmationLocked(generation: Int, url: String, probe: HealthProbe) {
         if (session.notePublicProbe(generation, url, probe.statusCode, probe.body)) {
             healthTracker.reset()
+            prefs.setTunnelCooldown(0L, 0)
             publish(
                 stateFlow.value.copy(
                     tunnelPhase = TunnelPhase.Up,
@@ -468,7 +490,27 @@ object ShareHub {
      * After the tunnel has been confirmed up, limited auto-reconnect still applies,
      * and exhausted retries may stop the bound session.
      */
-    private fun captureFailure(generation: Int, kind: FailureKind, reason: String): FailureWork {
+    private fun publishRateLimitLocked(remainingMs: Long) {
+        publish(
+            stateFlow.value.copy(
+                tunnelPhase = TunnelPhase.Failed(
+                    app.getString(R.string.tunnel_rate_limited, cooldownSeconds(remainingMs)),
+                ),
+                error = null,
+            ),
+        )
+    }
+
+    private fun cooldownSeconds(remainingMs: Long): Int {
+        return ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+    }
+
+    private fun captureFailure(
+        generation: Int,
+        kind: FailureKind,
+        reason: String,
+        standalone: Boolean = false,
+    ): FailureWork {
         val effect = when (kind) {
             FailureKind.STARTUP_TIMEOUT -> session.onStartupTimeout(generation)
             FailureKind.PROCESS_EXIT -> session.onProcessExit(generation)
@@ -485,11 +527,14 @@ object ShareHub {
             FailureEffect.Ignored -> Unit
             FailureEffect.KeptServer -> {
                 prefs.setTunnelWanted(false)
+                val message = if (standalone) {
+                    reason
+                } else {
+                    app.getString(R.string.tunnel_start_failed_server_kept, reason)
+                }
                 publish(
                     stateFlow.value.copy(
-                        tunnelPhase = TunnelPhase.Failed(
-                            app.getString(R.string.tunnel_start_failed_server_kept, reason),
-                        ),
+                        tunnelPhase = TunnelPhase.Failed(message),
                         publicUrl = null,
                         tunnelLog = session.log,
                         error = null,

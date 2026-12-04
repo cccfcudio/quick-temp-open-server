@@ -4,6 +4,20 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Stable sideload certificate for GitHub Release APKs. Absent locally, assembleDebug
+// still uses the machine debug keystore; that APK must not be published.
+val sideloadKeystorePath = System.getenv("OPENSHELF_KEYSTORE")?.trim().orEmpty()
+val sideloadStorePassword = System.getenv("OPENSHELF_KEYSTORE_PASSWORD")?.trim().orEmpty()
+val sideloadKeyAlias = System.getenv("OPENSHELF_KEY_ALIAS")?.trim().orEmpty().ifEmpty { "quicktemp" }
+val sideloadKeyPassword = System.getenv("OPENSHELF_KEY_PASSWORD")?.trim().orEmpty().ifEmpty { sideloadStorePassword }
+val sideloadKeystore = sideloadKeystorePath.takeIf { it.isNotEmpty() }?.let { file(it) }
+val useSideloadSigning = sideloadKeystore != null &&
+    sideloadKeystore.isFile &&
+    sideloadStorePassword.isNotEmpty()
+if (System.getenv("OPENSHELF_REQUIRE_SIDELOAD") == "1" && !useSideloadSigning) {
+    error("Sideload signing was required, but OPENSHELF_KEYSTORE is missing or incomplete.")
+}
+
 android {
     namespace = "app.openshelf"
     compileSdk = 35
@@ -13,20 +27,39 @@ android {
         minSdk = 26
         targetSdk = 35
         // Keep versionName in sync with PRODUCT_VERSION / Server header in core HttpIo.kt.
-        versionCode = 18
-        versionName = "0.1.17"
+        versionCode = 19
+        versionName = "0.1.18"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        if (useSideloadSigning && sideloadKeystore != null) {
+            create("sideload") {
+                storeFile = sideloadKeystore
+                storePassword = sideloadStorePassword
+                keyAlias = sideloadKeyAlias
+                keyPassword = sideloadKeyPassword
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (useSideloadSigning) {
+                signingConfig = signingConfigs.getByName("sideload")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            if (useSideloadSigning) {
+                signingConfig = signingConfigs.getByName("sideload")
+            }
         }
     }
 
@@ -53,7 +86,7 @@ android {
 }
 
 base {
-    archivesName.set("quick-temp-open-server-0.1.17")
+    archivesName.set("quick-temp-open-server-0.1.18")
 }
 
 dependencies {

@@ -9,7 +9,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 
-internal const val PRODUCT_VERSION = "0.1.17"
+internal const val PRODUCT_VERSION = "0.1.18"
 internal const val SERVER_PRODUCT = "QuickTempOpenServer/$PRODUCT_VERSION"
 
 /** same-origin keeps a same-origin form POST's Origin intact. no-referrer turns it into the literal "null". */
