@@ -124,14 +124,18 @@ class DownloadService : Service() {
         var lastNotifiedPct = -1
         var lastNotifyNs = 0L
         fun publishProgress(doneFiles: Int, fileName: String, currentBytes: Long) {
-            val pct = ZipPack.percent(currentBytes, totalBytes, doneFiles, files.size)
+            val pct = ZipPack.percent(currentBytes, totalBytes)
             DownloadHub.update(doneFiles, files.size, fileName, pct, currentBytes, totalBytes)
             val now = System.nanoTime()
             if (pct != lastNotifiedPct && (now - lastNotifyNs >= 250_000_000L || pct == 100)) {
                 lastNotifiedPct = pct
                 lastNotifyNs = now
                 val text = getString(R.string.download_running_pct, pct, doneFiles, files.size)
-                manager.notify(NOTIFICATION_ID, buildNotification(text, pct, 100, ongoing = true))
+                val spinning = totalBytes <= 0L && pct < 100
+                manager.notify(
+                    NOTIFICATION_ID,
+                    buildNotification(text, pct, if (spinning) 0 else 100, ongoing = true, indeterminate = spinning),
+                )
             }
         }
         files.forEachIndexed { index, (name, _) ->
@@ -231,6 +235,7 @@ class DownloadService : Service() {
                 val count = input.read(buffer)
                 if (count < 0) {
                     if (pending > 0L) {
+                        output.flush()
                         onBytes(pending)
                     }
                     return
@@ -247,6 +252,7 @@ class DownloadService : Service() {
                 val now = System.nanoTime()
                 if (now - lastEmitNs >= 80_000_000L) {
                     lastEmitNs = now
+                    output.flush()
                     onBytes(pending)
                     pending = 0L
                 }
@@ -286,7 +292,13 @@ class DownloadService : Service() {
         manager.notify(DONE_ID, buildNotification(text, 0, 0, ongoing = false))
     }
 
-    private fun buildNotification(text: String, done: Int, total: Int, ongoing: Boolean): Notification {
+    private fun buildNotification(
+        text: String,
+        done: Int,
+        total: Int,
+        ongoing: Boolean,
+        indeterminate: Boolean = false,
+    ): Notification {
         val open = PendingIntent.getActivity(
             this,
             9,
@@ -301,8 +313,10 @@ class DownloadService : Service() {
             .setOnlyAlertOnce(true)
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
-        if (ongoing && total > 0) {
-            builder.setProgress(total, done, false)
+        if (ongoing && indeterminate) {
+            builder.setProgress(0, 0, true)
+        } else if (ongoing && total > 0) {
+            builder.setProgress(total, done.coerceIn(0, total), false)
         }
         return builder.build()
     }

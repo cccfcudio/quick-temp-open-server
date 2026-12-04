@@ -34,6 +34,7 @@ class CloudflaredRunner(private val context: Context) {
                 val env = environment()
                 env["HOME"] = home.absolutePath
                 env["TMPDIR"] = context.cacheDir.absolutePath
+                env["OPENSHELF_EDGE_IP"] = edgeIpVersion
                 if (dnsServers.isNotEmpty()) {
                     env["OPENSHELF_DNS_SERVERS"] = dnsServers.joinToString(",")
                 }

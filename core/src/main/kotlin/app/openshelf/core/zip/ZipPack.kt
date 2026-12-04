@@ -48,14 +48,16 @@ object ZipPack {
         return name.substring(dot + 1).lowercase() in ALREADY_COMPRESSED
     }
 
-    fun percent(doneBytes: Long, totalBytes: Long, doneEntries: Int, totalEntries: Int): Int {
-        if (totalBytes > 0L) {
-            return ((doneBytes.coerceAtMost(totalBytes) * 100L) / totalBytes).toInt().coerceIn(0, 100)
+    /**
+     * Percent of source bytes packed. Entry counts are not a substitute:
+     * a single file whose size is unknown used to jump to 99% before any
+     * byte was written.
+     */
+    fun percent(doneBytes: Long, totalBytes: Long): Int {
+        if (totalBytes <= 0L) {
+            return 0
         }
-        if (totalEntries > 0) {
-            return ((doneEntries.coerceAtMost(totalEntries) * 100) / totalEntries).coerceIn(0, 100)
-        }
-        return 0
+        return ((doneBytes.coerceAtMost(totalBytes) * 100L) / totalBytes).toInt().coerceIn(0, 100)
     }
 
     fun planTree(
@@ -145,6 +147,7 @@ object ZipPack {
         plans: List<ZipEntryPlan>,
         output: OutputStream,
         maxBytes: Long = MAX_BYTES,
+        progressIntervalNs: Long = 80_000_000L,
         onProgress: (ZipProgress) -> Unit = {},
     ) {
         writeInternal(
@@ -152,6 +155,7 @@ object ZipPack {
             plans = plans,
             output = output,
             maxBytes = maxBytes,
+            progressIntervalNs = progressIntervalNs,
             onEntry = null,
             onProgress = onProgress,
         )
@@ -162,6 +166,7 @@ object ZipPack {
         plans: List<ZipEntryPlan>,
         output: OutputStream,
         maxBytes: Long,
+        progressIntervalNs: Long = 80_000_000L,
         onEntry: ((done: Int, total: Int, name: String) -> Unit)?,
         onProgress: ((ZipProgress) -> Unit)?,
     ) {
@@ -181,7 +186,7 @@ object ZipPack {
                 val doneEntries = index + 1
                 onEntry?.invoke(doneEntries, totalEntries, plan.archiveName)
                 if (onProgress != null) {
-                    val pct = percent(actual, totalBytes, index, totalEntries).coerceAtMost(99)
+                    val pct = percent(actual, totalBytes).coerceAtMost(99)
                     onProgress(ZipProgress(doneEntries, totalEntries, actual, totalBytes, pct, plan.archiveName))
                     lastEmitNs = System.nanoTime()
                 }
@@ -227,9 +232,12 @@ object ZipPack {
                             zip.write(buffer, 0, count)
                             if (onProgress != null) {
                                 val now = System.nanoTime()
-                                if (now - lastEmitNs >= 80_000_000L) {
+                                if (now - lastEmitNs >= progressIntervalNs) {
                                     lastEmitNs = now
-                                    val pct = percent(actual, totalBytes, doneEntries, totalEntries).coerceAtMost(99)
+                                    // Flush so the percent cannot run ahead of bytes that
+                                    // have actually left the process toward the client.
+                                    zip.flush()
+                                    val pct = percent(actual, totalBytes).coerceAtMost(99)
                                     onProgress(
                                         ZipProgress(doneEntries, totalEntries, actual, totalBytes, pct, plan.archiveName),
                                     )

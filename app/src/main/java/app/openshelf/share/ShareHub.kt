@@ -11,14 +11,14 @@ import app.openshelf.core.auth.PasswordGenerator
 import app.openshelf.core.http.ShareHttpServer
 import app.openshelf.core.tunnel.FailureEffect
 import app.openshelf.core.tunnel.HealthVerdict
+import app.openshelf.core.tunnel.EdgeIp
+import app.openshelf.core.tunnel.PublicHealthProbe
 import app.openshelf.core.tunnel.TunnelHealth
 import app.openshelf.core.tunnel.TunnelHealthTracker
 import app.openshelf.core.tunnel.TunnelRunPhase
 import app.openshelf.core.tunnel.TunnelSession
 import app.openshelf.core.tunnel.TunnelTiming
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -62,6 +62,7 @@ object ShareHub {
     private val session = TunnelSession(maxAutoRestarts = MAX_AUTO_RESTARTS)
     private val healthTracker = TunnelHealthTracker(MAX_CONSECUTIVE_FAILURES)
     private var probeSerial: Int = 0
+    private var edgeIpVersion: String = EdgeIp.AUTO
     private val healthExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "openshelf-tunnel-health").apply { isDaemon = true }
     }
@@ -133,14 +134,15 @@ object ShareHub {
         val (origin, generation, previousRunner) = launchInfo
         previousRunner?.stop()
         val dnsServers = NetInfo.dnsServers(app)
-        val edgeIpVersion = NetInfo.edgeIpVersion(app)
+        val selectedEdge = NetInfo.edgeIpVersion(app)
         val cloudflared = CloudflaredRunner(app)
         synchronized(this) {
             if (!session.isCurrent(generation)) {
                 return
             }
             runner = cloudflared
-            session.appendLog(generation, "edge-ip-version $edgeIpVersion")
+            edgeIpVersion = selectedEdge
+            session.appendLog(generation, "edge-ip-version $selectedEdge")
             publish(stateFlow.value.copy(tunnelLog = session.log, publicUrl = session.publicUrl))
             scheduleStartupTimeoutLocked(generation)
         }
@@ -148,7 +150,7 @@ object ShareHub {
             cloudflared.start(
                 originUrl = origin,
                 dnsServers = dnsServers,
-                edgeIpVersion = edgeIpVersion,
+                edgeIpVersion = selectedEdge,
                 onLog = { line -> onLog(generation, line) },
                 onUrl = { url -> onUrl(generation, url) },
                 onExit = { code -> onExit(generation, code) },
@@ -317,7 +319,18 @@ object ShareHub {
                 TunnelRunPhase.UP, TunnelRunPhase.UNREACHABLE -> ProbeMode.MONITOR
                 TunnelRunPhase.IDLE, TunnelRunPhase.STARTING, TunnelRunPhase.FAILED -> return
             }
-            ProbeRequest(url = url, processAlive = runner?.isAlive() == true, mode = mode)
+            val timeoutMs = if (mode == ProbeMode.CONFIRM) {
+                TunnelTiming.CONFIRM_PROBE_TIMEOUT_MS
+            } else {
+                TunnelTiming.MONITOR_PROBE_TIMEOUT_MS
+            }
+            ProbeRequest(
+                url = url,
+                processAlive = runner?.isAlive() == true,
+                mode = mode,
+                timeoutMs = timeoutMs,
+                edgeIp = edgeIpVersion,
+            )
         }
         healthExecutor.execute {
             if (!snapshot.processAlive) {
@@ -339,7 +352,7 @@ object ShareHub {
                 finishFailure(work)
                 return@execute
             }
-            val probe = readHealthz(snapshot.url)
+            val probe = readHealthz(snapshot.url, snapshot.timeoutMs, snapshot.edgeIp)
             val work = synchronized(this) {
                 if (serial != probeSerial || !session.isCurrent(generation) || session.publicUrl != snapshot.url) {
                     return@synchronized null
@@ -429,37 +442,19 @@ object ShareHub {
         return null
     }
 
-    private fun readHealthz(publicUrl: String): HealthProbe {
+    private fun readHealthz(publicUrl: String, timeoutMs: Int, edgeIp: String): HealthProbe {
         val target = publicUrl.trimEnd('/') + "/healthz"
-        var connection: HttpURLConnection? = null
-        return try {
-            connection = (URL(target).openConnection() as HttpURLConnection).apply {
-                connectTimeout = HEALTH_TIMEOUT_MS
-                readTimeout = HEALTH_TIMEOUT_MS
-                requestMethod = "GET"
-                instanceFollowRedirects = false
-                useCaches = false
-            }
-            val code = connection.responseCode
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val body = stream?.use { input ->
-                val buf = ByteArray(256)
-                val read = input.read(buf)
-                if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
-            } ?: ""
-            if (!TunnelHealth.isHealthyHealthz(code, body)) {
-                android.util.Log.i(TAG, "tunnel probe $target -> $code")
-            }
-            HealthProbe(code, body)
-        } catch (error: Exception) {
-            android.util.Log.i(TAG, "tunnel probe fail $target: ${error.message}")
-            HealthProbe(statusCode = 0, body = "")
-        } finally {
-            connection?.disconnect()
+        val result = PublicHealthProbe(timeoutMs = timeoutMs, edgeIp = edgeIp).fetch(target)
+        if (!TunnelHealth.isHealthyHealthz(result.statusCode, result.body)) {
+            android.util.Log.i(TAG, "tunnel probe $target -> ${result.statusCode}")
         }
+        return HealthProbe(result.statusCode, result.body)
     }
 
     private fun publish(next: ShareUiState) {
+        // Caller holds the ShareHub lock. The public hostname is what a
+        // loopback (cloudflared) POST may use when Host was rewritten.
+        server?.setPublicTunnelHost(session.publicUrl)
         stateFlow.value = next
         val callback = listener
         if (callback != null) {
@@ -607,6 +602,8 @@ object ShareHub {
         val url: String,
         val processAlive: Boolean,
         val mode: ProbeMode,
+        val timeoutMs: Int,
+        val edgeIp: String,
     )
 
     private data class HealthProbe(
@@ -621,7 +618,6 @@ object ShareHub {
     )
 
     private const val TAG = "QuickTemp"
-    private const val HEALTH_TIMEOUT_MS = 12_000
     private const val MAX_CONSECUTIVE_FAILURES = 3
     private const val MAX_AUTO_RESTARTS = 2
     private const val AUTO_RESTART_DELAY_MS = 5_000L
