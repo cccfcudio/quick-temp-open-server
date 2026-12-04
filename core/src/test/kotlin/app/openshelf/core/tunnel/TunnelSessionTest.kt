@@ -309,6 +309,73 @@ class TunnelSessionTest {
         assertEquals(null, TunnelLogParser.findUrl("INF no tunnel yet"))
     }
 
+    @Test
+    fun provisioning429KeepsTheServerAndWaitsBeforeAnotherTunnel() {
+        var now = 10_000L
+        val session = TunnelSession(clock = { now })
+        session.markServerRunning(true)
+        val generation = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
+        val line = "ERR quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"
+        assertTrue(session.appendLog(generation, line))
+        assertEquals(1, session.rateLimitStrikes)
+        assertEquals(TunnelRateLimit.INITIAL_COOLDOWN_MS, session.rateLimitRemainingMs())
+
+        val effect = session.onProcessExit(generation)
+        assertTrue(effect is FailureEffect.KeptServer)
+        assertTrue(session.serverRunning)
+        assertFalse(session.reachedUp)
+        assertEquals(TunnelRunPhase.FAILED, session.phase)
+        assertNull(session.beginTunnel(autoRestart = false))
+        assertNull(session.beginTunnel(autoRestart = true))
+
+        now += TunnelRateLimit.INITIAL_COOLDOWN_MS - 1L
+        assertNull(session.beginTunnel(autoRestart = false))
+        now += 1L
+        assertNotNull(session.beginTunnel(autoRestart = false))
+    }
+
+    @Test
+    fun repeated429DoublesTheCooldownAndAHealthyTunnelClearsIt() {
+        var now = 5_000L
+        val session = TunnelSession(clock = { now })
+        session.markServerRunning(true)
+        val first = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
+        val line = "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"
+        session.appendLog(first, line)
+        session.onProcessExit(first)
+        now += TunnelRateLimit.INITIAL_COOLDOWN_MS
+        val second = session.beginTunnel(autoRestart = false) ?: error("retry was ignored")
+        session.appendLog(second, line)
+        assertEquals(2, session.rateLimitStrikes)
+        assertEquals(TunnelRateLimit.INITIAL_COOLDOWN_MS * 2L, session.rateLimitRemainingMs())
+
+        session.acceptUrl(second, URL)
+        assertTrue(session.notePublicProbe(second, URL, 200, "{\"ok\":true}"))
+        assertEquals(0, session.rateLimitStrikes)
+        assertEquals(0L, session.rateLimitRemainingMs())
+        assertTrue(session.reachedUp)
+    }
+
+    @Test
+    fun unrelated429AndRestoredCooldownDoNotCreateATunnel() {
+        assertFalse(TunnelRateLimit.isProvisioningLimit("origin returned HTTP 429"))
+        assertTrue(
+            TunnelRateLimit.isProvisioningLimit(
+                "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed",
+            ),
+        )
+        var now = 1_000L
+        val session = TunnelSession(clock = { now })
+        session.markServerRunning(true)
+        val generation = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
+        session.appendLog(generation, "origin returned HTTP 429")
+        assertEquals(0, session.rateLimitStrikes)
+        session.restoreRateLimit(untilEpochMs = now + 5_000L, strikes = 3)
+        assertEquals(5_000L, session.rateLimitRemainingMs())
+        assertNull(session.beginTunnel(autoRestart = false))
+        assertEquals(TunnelRateLimit.MAX_COOLDOWN_MS, TunnelRateLimit.nextCooldownMs(8))
+    }
+
     private fun runningSession(maxAutoRestarts: Int = 2): TunnelSession {
         return TunnelSession(maxAutoRestarts = maxAutoRestarts).also { it.markServerRunning(true) }
     }

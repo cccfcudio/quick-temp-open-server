@@ -59,6 +59,7 @@
     <string name="tunnel_retrying">Temporarily unreachable, retrying (%1$d/%2$d)…</string>
     <string name="tunnel_reconnecting">Tunnel disconnected, auto-reconnecting (%1$d/%2$d)…</string>
     <string name="tunnel_exit">cloudflared exited (%1$d)</string>
+    <string name="tunnel_rate_limited">Cloudflare temporarily refused a new Quick Tunnel (HTTP 429). Wait %1$d seconds before trying again. This app will not request another tunnel until then. The local server is still running.</string>
     <string name="error_bind">Could not bind port %1$d</string>
     <string name="section_drivers">Other storage (later)</string>
     <string name="driver_todo">v1 mounts local folders only. These drivers are not implemented.</string>

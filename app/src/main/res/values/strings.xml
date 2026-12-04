@@ -59,6 +59,7 @@
     <string name="tunnel_retrying">暫時連唔上，正在重試（%1$d/%2$d）…</string>
     <string name="tunnel_reconnecting">隧道斷線，正在自動重連（%1$d/%2$d）…</string>
     <string name="tunnel_exit">cloudflared 結束（%1$d）</string>
+    <string name="tunnel_rate_limited">Cloudflare 暫時拒絕建立新的 Quick Tunnel（HTTP 429）。請等 %1$d 秒再試。期間唔會再向 Tunnelstore 申請。本機伺服器仍然運作。</string>
     <string name="error_bind">無法綁定連接埠 %1$d</string>
     <string name="section_drivers">其他儲存（稍後先做）</string>
     <string name="driver_todo">v1 只掛載本機資料夾。下面嘅驅動未實作。</string>
