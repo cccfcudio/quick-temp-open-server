@@ -117,12 +117,56 @@ button:hover, .btn:hover { filter: brightness(1.05); }
   top: var(--top);
   z-index: 19;
   margin: 0;
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--surface);
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);
   padding: 0.7rem 1.15rem;
-  font-weight: 700;
+  box-shadow: var(--shadow);
 }
 #progress[hidden] { display: none; }
+.progress-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-weight: 700;
+  font-size: 0.94rem;
+}
+.progress-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.progress-pct {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  font-size: 1rem;
+}
+.progress-close {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  padding: 0.1rem 0.4rem;
+  font-size: 1.1rem;
+  line-height: 1;
+}
+.progress-track {
+  margin-top: 0.45rem;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+.progress-meta {
+  margin-top: 0.35rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 input, button { font: inherit; }
 input[type=text], input[type=password], input[type=search], textarea {
   width: 100%;
@@ -335,19 +379,26 @@ input[type=checkbox] { width: 1.05rem; height: 1.05rem; accent-color: var(--acce
   padding: 0.55rem 0.75rem;
 }
 .mounts { list-style: none; padding: 0; margin: 0.6rem 0 0; display: grid; gap: 0.55rem; }
-.mounts a {
+.mount-row {
   display: flex;
   align-items: center;
-  gap: 0.7rem;
-  padding: 0.85rem 0.95rem;
+  gap: 0.65rem;
+  padding: 0.65rem 0.85rem;
   border: 1px solid var(--line);
   border-radius: 12px;
+  background: var(--surface-2);
+}
+.mount-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+.mount-link {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
   text-decoration: none;
   color: inherit;
-  background: var(--surface-2);
   font-weight: 600;
 }
-.mounts a:hover { border-color: var(--accent); background: var(--accent-soft); }
 .links { list-style: none; padding: 0; margin: 0.6rem 0 0.4rem; display: flex; flex-direction: column; gap: 0.45rem; }
 .plain { margin: 0.4rem 0 0.8rem; padding-left: 1.15rem; }
 .split { display: grid; grid-template-columns: 1fr; gap: 1.15rem; }
@@ -455,17 +506,32 @@ internal fun homePage(store: FileStore): String {
         "<p class=\"empty\">未有掛載任何資料夾。</p>"
     } else {
         buildString {
+            append("<form id=\"mounts-form\" method=\"post\" action=\"/zip-mounts\">")
+            append("<input type=\"hidden\" name=\"op\" value=\"\">")
+            append("<div class=\"actions\">")
+            append("<label class=\"pick\"><input id=\"pick-mounts\" type=\"checkbox\" aria-label=\"全選資料夾\"></label>")
+            append("<button type=\"submit\" data-progress=\"正在打包所選資料夾…\">打包所選資料夾 ZIP</button>")
+            append("</div>")
             append("<ul class=\"mounts\">")
             for (mount in mounts) {
                 val href = Paths.joinUrl("/browse", mount.id, "")
-                append("<li><a href=\"")
+                val zipHref = Paths.joinUrl("/zip", mount.id, "")
+                append("<li class=\"mount-row\">")
+                append("<label class=\"pick\"><input type=\"checkbox\" name=\"mount\" value=\"")
+                append(esc(mount.id))
+                append("\" aria-label=\"").append(esc(mount.displayName)).append("\"></label>")
+                append("<a class=\"mount-link\" href=\"")
                 append(esc(href))
                 append("\">")
                 append(iconSvg(FileIcon.FOLDER))
                 append(esc(mount.displayName))
-                append("</a></li>")
+                append("</a>")
+                append("<a class=\"btn ghost\" data-progress=\"開始打包資料夾…\" href=\"")
+                append(esc(zipHref))
+                append("\">打包 ZIP</a>")
+                append("</li>")
             }
-            append("</ul>")
+            append("</ul></form>")
         }
     }
     return page(
@@ -473,7 +539,7 @@ internal fun homePage(store: FileStore): String {
         """
         <section class="panel">
           <h1>快速臨時開放伺服器</h1>
-          <p class="note">已掛載嘅本機資料夾。WebDAV 根目錄係 <code>/dav/</code>。</p>
+          <p class="note">已掛載嘅本機資料夾。可多選或直接打包成個資料夾成 ZIP 下載。WebDAV 根目錄係 <code>/dav/</code>。</p>
           $rows
         </section>
         """.trimIndent(),
@@ -780,7 +846,10 @@ private fun listingTable(
                 append("</span><span>")
                 append(esc(TextFormat.clock(entry.modifiedEpochMs)))
                 append("</span></div><div class=\"act\">")
-                if (!entry.directory) {
+                if (entry.directory) {
+                    val zipSub = Paths.joinUrl("/zip", mountId, child)
+                    append("<a class=\"btn ghost\" data-progress=\"開始打包資料夾…\" href=\"").append(esc(zipSub)).append("\">打包 ZIP</a>")
+                } else {
                     val download = Paths.joinUrl("/raw", mountId, child) + "?download=1"
                     append("<a class=\"btn\" data-progress=\"開始下載…\" href=\"").append(esc(download)).append("\">下載</a>")
                 }
@@ -791,6 +860,7 @@ private fun listingTable(
     }
     return """
         <form id="batch" method="post" action="/batch">
+          <input type="hidden" name="op" value="">
           ${hiddenListing(mountId, relative, options, window.page)}
           <div class="actions">
             <button type="submit" form="batch" formaction="/download" data-progress="正在準備下載…">下載所選</button>
@@ -974,23 +1044,135 @@ private fun page(title: String, body: String): String {
           <a class="brand" href="/"><span class="mark" aria-hidden="true">快</span><span class="brand-name">快速臨時開放伺服器</span></a>
           <button type="button" class="ghost" id="theme">外觀</button>
         </header>
-        <p id="progress" hidden></p>
+        <div id="progress" hidden>
+          <div class="progress-head">
+            <span class="progress-label" id="progress-label"></span>
+            <span class="progress-pct" id="progress-pct">0%</span>
+            <button type="button" class="progress-close" id="progress-close" aria-label="關閉">×</button>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+          <div class="progress-meta" id="progress-meta"></div>
+        </div>
         <main>
         $body
         </main>
         <script>
-        document.addEventListener("click", function (event) {
-          var node = event.target;
-          if (!node) return;
-          if (node.nodeType === 3) node = node.parentElement;
-          if (!node || !node.closest) return;
-          var el = node.closest("[data-progress]");
-          if (!el) return;
+        (function () {
           var bar = document.getElementById("progress");
-          if (!bar) return;
-          bar.hidden = false;
-          bar.textContent = el.getAttribute("data-progress") || "";
-        });
+          var labelEl = document.getElementById("progress-label");
+          var pctEl = document.getElementById("progress-pct");
+          var fillEl = document.getElementById("progress-fill");
+          var metaEl = document.getElementById("progress-meta");
+          var closeBtn = document.getElementById("progress-close");
+          var pollTimer = null;
+          var hideTimer = null;
+
+          function fmtBytes(n) {
+            if (!n || n <= 0) return "";
+            if (n < 1024) return n + " B";
+            if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+            if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+            return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+          }
+
+          function stopPolling() {
+            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+          }
+
+          function makeOpId() {
+            return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+          }
+
+          function setBar(label, pct, meta) {
+            if (!bar) return;
+            var p = Math.max(0, Math.min(100, Math.round(pct || 0)));
+            bar.hidden = false;
+            if (labelEl) labelEl.textContent = label || "";
+            if (pctEl) pctEl.textContent = p + "%";
+            if (fillEl) fillEl.style.width = p + "%";
+            if (metaEl) metaEl.textContent = meta || "";
+          }
+
+          function startTrack(opId, baseLabel) {
+            stopPolling();
+            setBar(baseLabel, 0, "準備串流中…");
+            var ticks = 0;
+            pollTimer = setInterval(function () {
+              ticks += 1;
+              if (ticks > 2400) { stopPolling(); return; }
+              fetch("/api/progress?op=" + encodeURIComponent(opId), {
+                credentials: "same-origin",
+                cache: "no-store"
+              }).then(function (res) {
+                if (!res.ok) return null;
+                return res.json();
+              }).then(function (data) {
+                if (!data) return;
+                if (data.state === "pending") return;
+                var parts = [];
+                if (data.total_items > 0) parts.push(data.done_items + "/" + data.total_items + " 項");
+                if (data.done_bytes > 0) {
+                  parts.push(data.total_bytes > 0
+                    ? fmtBytes(data.done_bytes) + " / " + fmtBytes(data.total_bytes)
+                    : fmtBytes(data.done_bytes));
+                }
+                if (data.name) parts.push(data.name);
+                if (data.state === "done") {
+                  setBar("已完成下載", 100, parts.join(" · "));
+                  stopPolling();
+                  hideTimer = setTimeout(function () { if (bar) bar.hidden = true; }, 4000);
+                } else if (data.state === "error") {
+                  setBar("未能完成：" + (data.message || "發生錯誤"), data.percent || 0, "");
+                  stopPolling();
+                } else {
+                  setBar(baseLabel, data.percent || 0, parts.join(" · "));
+                }
+              }).catch(function () {});
+            }, 250);
+          }
+
+          function attachOpToHref(href, opId) {
+            var clean = href.replace(/([?&])op=[^&]*/g, "$1").replace(/[?&]$/, "").replace("?&", "?");
+            return clean + (clean.indexOf("?") >= 0 ? "&" : "?") + "op=" + encodeURIComponent(opId);
+          }
+
+          if (closeBtn) {
+            closeBtn.addEventListener("click", function () {
+              stopPolling();
+              if (bar) bar.hidden = true;
+            });
+          }
+
+          document.addEventListener("click", function (event) {
+            var node = event.target;
+            if (!node) return;
+            if (node.nodeType === 3) node = node.parentElement;
+            if (!node || !node.closest) return;
+            var el = node.closest("[data-progress]");
+            if (!el) return;
+            var msg = el.getAttribute("data-progress") || "處理中…";
+            var opId = makeOpId();
+            if (el.tagName === "A" && el.getAttribute("href")) {
+              el.setAttribute("href", attachOpToHref(el.getAttribute("href"), opId));
+              startTrack(opId, msg);
+            } else if (el.tagName === "BUTTON") {
+              var form = el.form || el.closest("form");
+              if (form) {
+                var opInput = form.querySelector("input[name=op]");
+                if (opInput) opInput.value = opId;
+                var action = el.getAttribute("formaction") || form.getAttribute("action") || "";
+                if (action.indexOf("/zip") >= 0 || action.indexOf("/download") >= 0) {
+                  startTrack(opId, msg);
+                } else {
+                  setBar(msg, 0, "");
+                }
+              } else {
+                setBar(msg, 0, "");
+              }
+            }
+          });
+        })();
         document.addEventListener("error", function (event) {
           var node = event.target;
           if (!node || node.tagName !== "IMG" || !node.classList) return;
@@ -1053,6 +1235,21 @@ private fun page(title: String, body: String): String {
                 var all = rowBoxes.length > 0;
                 for (var k = 0; k < rowBoxes.length; k++) if (!rowBoxes[k].checked) all = false;
                 master.checked = all;
+              });
+            }
+          }
+          var mountMaster = document.getElementById("pick-mounts");
+          if (mountMaster) {
+            mountMaster.addEventListener("change", function () {
+              var boxes = document.querySelectorAll("input[name=mount][type=checkbox]");
+              for (var i = 0; i < boxes.length; i++) boxes[i].checked = mountMaster.checked;
+            });
+            var mountBoxes = document.querySelectorAll("input[name=mount][type=checkbox]");
+            for (var m = 0; m < mountBoxes.length; m++) {
+              mountBoxes[m].addEventListener("change", function () {
+                var all = mountBoxes.length > 0;
+                for (var n = 0; n < mountBoxes.length; n++) if (!mountBoxes[n].checked) all = false;
+                mountMaster.checked = all;
               });
             }
           }

@@ -350,7 +350,8 @@ class ShareHttpServerTest {
             val folder = exchange(server.port, request("GET", "/zip/share/subdir", auth = "secret"))
             assertEquals(200, folder.status)
             assertTrue(folder.headers["content-type"]?.contains("application/zip") == true)
-            assertTrue((folder.headers["content-length"]?.toLongOrNull() ?: 0L) > 0L)
+            assertEquals("chunked", folder.headers["transfer-encoding"]?.lowercase())
+            assertTrue(folder.body.isNotEmpty())
             val disposition = folder.headers["content-disposition"] ?: ""
             assertTrue(disposition.contains("subdir.zip"))
             val packed = zipEntries(folder.body)
@@ -452,7 +453,8 @@ class ShareHttpServerTest {
                 ),
             )
             assertEquals(200, packed.status)
-            assertTrue((packed.headers["content-length"]?.toLongOrNull() ?: 0L) > 0L)
+            assertEquals("chunked", packed.headers["transfer-encoding"]?.lowercase())
+            assertTrue(packed.body.isNotEmpty())
             val entries = zipEntries(packed.body)
             assertEquals("jpeg-bytes", entries["Default_20251219_221552.jpg"])
             assertEquals("hidden-bytes", entries["zero-but-real.jpg"])
@@ -873,6 +875,80 @@ class ShareHttpServerTest {
                 ),
             )
             assertEquals(204, unlocked.status)
+        }
+    }
+
+    @Test
+    fun streamingZipMultiMountsAndProgressApiReportPercentage() {
+        val dirA = Files.createTempDirectory("openshelf-ma").toFile()
+        val dirB = Files.createTempDirectory("openshelf-mb").toFile()
+        try {
+            File(dirA, "a.txt").writeText("folder-a-data")
+            File(dirB, "b.txt").writeText("folder-b-data")
+            val store = DirectoryFileStore(
+                listOf(
+                    DirectoryFileStore.Root("ma", "MountA", dirA),
+                    DirectoryFileStore.Root("mb", "MountB", dirB),
+                ),
+            )
+            val server = ShareHttpServer(
+                store = store,
+                password = { "secret" },
+                bindHost = "127.0.0.1",
+                requestedPort = 0,
+            )
+            server.start()
+            try {
+                val home = exchange(server.port, request("GET", "/", auth = "secret"))
+                assertEquals(200, home.status)
+                val homeHtml = home.body.toString(Charsets.UTF_8)
+                assertTrue(homeHtml.contains("action=\"/zip-mounts\""))
+                assertTrue(homeHtml.contains("id=\"progress-pct\""))
+                assertTrue(homeHtml.contains("/zip/ma"))
+
+                val multiZip = exchange(
+                    server.port,
+                    request(
+                        "POST",
+                        "/zip-mounts",
+                        auth = "secret",
+                        body = "mount=ma&mount=mb&op=opzip1".toByteArray(Charsets.UTF_8),
+                    ),
+                )
+                assertEquals(200, multiZip.status)
+                assertEquals("chunked", multiZip.headers["transfer-encoding"]?.lowercase())
+                val entries = zipEntries(multiZip.body)
+                assertEquals("folder-a-data", entries["MountA/a.txt"])
+                assertEquals("folder-b-data", entries["MountB/b.txt"])
+
+                val zipProg = exchange(
+                    server.port,
+                    request("GET", "/api/progress?op=opzip1", auth = "secret"),
+                )
+                assertEquals(200, zipProg.status)
+                val zipJson = zipProg.body.toString(Charsets.UTF_8)
+                assertTrue(zipJson.contains("\"state\":\"done\""))
+                assertTrue(zipJson.contains("\"percent\":100"))
+
+                val single = exchange(
+                    server.port,
+                    request("GET", "/raw/ma/a.txt?download=1&op=opfile1", auth = "secret"),
+                )
+                assertEquals(200, single.status)
+                val fileProg = exchange(
+                    server.port,
+                    request("GET", "/api/progress?op=opfile1", auth = "secret"),
+                )
+                assertEquals(200, fileProg.status)
+                val fileJson = fileProg.body.toString(Charsets.UTF_8)
+                assertTrue(fileJson.contains("\"state\":\"done\""))
+                assertTrue(fileJson.contains("\"percent\":100"))
+            } finally {
+                server.stop()
+            }
+        } finally {
+            dirA.deleteRecursively()
+            dirB.deleteRecursively()
         }
     }
 

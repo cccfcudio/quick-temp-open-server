@@ -40,11 +40,13 @@ import app.openshelf.core.model.DriverKind
 import app.openshelf.core.model.ShareDefaults
 import app.openshelf.core.model.StoredMount
 import app.openshelf.core.model.StoredMountKind
+import app.openshelf.share.DownloadPhase
 import app.openshelf.share.ServerPhase
 import app.openshelf.share.GitHubProject
 import app.openshelf.share.ShareUiState
 import app.openshelf.share.UpdateStatus
 import app.openshelf.share.TunnelPhase
+import app.openshelf.share.ZipPhase
 
 @Composable
 fun HomeScreen(
@@ -53,6 +55,8 @@ fun HomeScreen(
     password: String,
     port: Int,
     share: ShareUiState,
+    zip: ZipPhase,
+    download: DownloadPhase,
     batteryExempt: Boolean,
     onUsername: (String) -> Unit,
     onPassword: (String) -> Unit,
@@ -62,6 +66,7 @@ fun HomeScreen(
     onImportMpc: () -> Unit,
     onAppShare: () -> Unit,
     onRemove: (StoredMount) -> Unit,
+    onZipMount: (StoredMount) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onStartTunnel: () -> Unit,
@@ -87,7 +92,8 @@ fun HomeScreen(
         OutlinedButton(onClick = onBrowse, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.browse))
         }
-        MountCard(mounts, onPick, onImportMpc, onAppShare, onRemove)
+        TransferProgressBanners(zip = zip, download = download)
+        MountCard(mounts, onPick, onImportMpc, onAppShare, onRemove, onZipMount)
         AuthCard(username, password, onUsername, onPassword, onGeneratePassword, onCopy)
         TunnelCard(share, password, onStartTunnel, onStopTunnel, onCopy, loginLink)
         ShareCard(share, port, onPort, onStart, onStop, onRefreshLan, onCopy, username, password, loginLink)
@@ -189,6 +195,7 @@ private fun MountCard(
     onImportMpc: () -> Unit,
     onAppShare: () -> Unit,
     onRemove: (StoredMount) -> Unit,
+    onZipMount: (StoredMount) -> Unit,
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -208,6 +215,7 @@ private fun MountCard(
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
+                    TextButton(onClick = { onZipMount(mount) }) { Text(stringResource(R.string.zip_short)) }
                     TextButton(onClick = { onRemove(mount) }) { Text(stringResource(R.string.unmount)) }
                 }
             }

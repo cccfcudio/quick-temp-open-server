@@ -6,7 +6,14 @@ import kotlinx.coroutines.flow.asStateFlow
 
 sealed interface ZipPhase {
     data object Idle : ZipPhase
-    data class Running(val done: Int, val total: Int, val name: String) : ZipPhase
+    data class Running(
+        val done: Int,
+        val total: Int,
+        val name: String,
+        val percent: Int = 0,
+        val doneBytes: Long = 0L,
+        val totalBytes: Long = 0L,
+    ) : ZipPhase
     data class Done(val label: String) : ZipPhase
     data class Failed(val message: String) : ZipPhase
 }
@@ -16,6 +23,7 @@ data class ZipRequest(
     val relative: String,
     val names: List<String>,
     val label: String,
+    val mountIds: List<String> = emptyList(),
 )
 
 object ZipHub {
@@ -31,13 +39,27 @@ object ZipHub {
             return false
         }
         request = next
-        state.value = ZipPhase.Running(0, 0, next.label)
+        state.value = ZipPhase.Running(0, 0, next.label, 0, 0L, 0L)
         true
     }
 
-    fun update(done: Int, total: Int, name: String) {
+    fun update(
+        done: Int,
+        total: Int,
+        name: String,
+        percent: Int = 0,
+        doneBytes: Long = 0L,
+        totalBytes: Long = 0L,
+    ) {
         if (state.value is ZipPhase.Running) {
-            state.value = ZipPhase.Running(done, total, name)
+            state.value = ZipPhase.Running(
+                done = done,
+                total = total,
+                name = name,
+                percent = percent.coerceIn(0, 100),
+                doneBytes = doneBytes.coerceAtLeast(0L),
+                totalBytes = totalBytes.coerceAtLeast(0L),
+            )
         }
     }
 

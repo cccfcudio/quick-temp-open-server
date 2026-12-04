@@ -3,8 +3,10 @@ package app.openshelf.core.zip
 import app.openshelf.core.store.FileStore
 import app.openshelf.core.store.Paths
 import app.openshelf.core.store.StoreException
+import java.io.BufferedOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -16,9 +18,45 @@ data class ZipEntryPlan(
     val directory: Boolean,
 )
 
+data class ZipProgress(
+    val doneEntries: Int,
+    val totalEntries: Int,
+    val doneBytes: Long,
+    val totalBytes: Long,
+    val percent: Int,
+    val name: String,
+)
+
 object ZipPack {
     const val MAX_ENTRIES: Int = 4000
     const val MAX_BYTES: Long = 4L * 1024L * 1024L * 1024L
+    private const val STREAM_BUFFER_SIZE: Int = 64 * 1024
+
+    private val ALREADY_COMPRESSED = setOf(
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif",
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "3gp", "ts",
+        "mp3", "aac", "m4a", "ogg", "opus", "flac", "wma",
+        "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst", "lz4",
+        "apk", "aab", "jar", "war", "pdf", "docx", "xlsx", "pptx", "epub",
+    )
+
+    fun isAlreadyCompressed(name: String): Boolean {
+        val dot = name.lastIndexOf('.')
+        if (dot < 0 || dot == name.length - 1) {
+            return false
+        }
+        return name.substring(dot + 1).lowercase() in ALREADY_COMPRESSED
+    }
+
+    fun percent(doneBytes: Long, totalBytes: Long, doneEntries: Int, totalEntries: Int): Int {
+        if (totalBytes > 0L) {
+            return ((doneBytes.coerceAtMost(totalBytes) * 100L) / totalBytes).toInt().coerceIn(0, 100)
+        }
+        if (totalEntries > 0) {
+            return ((doneEntries.coerceAtMost(totalEntries) * 100) / totalEntries).coerceIn(0, 100)
+        }
+        return 0
+    }
 
     fun planTree(
         store: FileStore,
@@ -37,6 +75,29 @@ object ZipPack {
         return budget.plans
     }
 
+    fun planMounts(
+        store: FileStore,
+        mountIds: List<String>,
+        maxEntries: Int = MAX_ENTRIES,
+        maxBytes: Long = MAX_BYTES,
+    ): List<ZipEntryPlan> {
+        val uniqueIds = mountIds.distinct()
+        if (uniqueIds.isEmpty()) {
+            throw StoreException(400, "未有選擇")
+        }
+        val budget = Budget(maxEntries, maxBytes)
+        val usedRoots = HashSet<String>()
+        for (mountId in uniqueIds) {
+            if (!Paths.isMountId(mountId)) {
+                throw StoreException(400, "路徑唔合法")
+            }
+            val stat = store.stat(mountId, "") ?: throw StoreException(404, "搵唔到")
+            val baseName = uniqueName(sanitizeSegment(stat.name), usedRoots)
+            fillDirectory(store, mountId, "", baseName, budget, maxBytes)
+        }
+        return budget.plans
+    }
+
     fun planSelection(
         store: FileStore,
         mountId: String,
@@ -48,13 +109,15 @@ object ZipPack {
             throw StoreException(400, "未有選擇")
         }
         val budget = Budget(maxEntries, maxBytes)
+        val usedTopNames = HashSet<String>()
         for (raw in paths) {
             val path = Paths.normalizeRelative(raw) ?: throw StoreException(400, "路徑唔合法")
             val stat = store.stat(mountId, path) ?: throw StoreException(404, "搵唔到")
+            val topName = uniqueName(sanitizeSegment(stat.name), usedTopNames)
             if (stat.directory) {
-                fillDirectory(store, mountId, path, sanitizeSegment(stat.name), budget, maxBytes)
+                fillDirectory(store, mountId, path, topName, budget, maxBytes)
             } else {
-                budget.add(ZipEntryPlan(mountId, path, sanitizeSegment(stat.name), budgetBytes(stat.size, maxBytes), false))
+                budget.add(ZipEntryPlan(mountId, path, topName, budgetBytes(stat.size, maxBytes), false))
             }
         }
         return budget.plans
@@ -67,16 +130,61 @@ object ZipPack {
         maxBytes: Long = MAX_BYTES,
         progress: (done: Int, total: Int, name: String) -> Unit = { _, _, _ -> },
     ) {
+        writeInternal(
+            store = store,
+            plans = plans,
+            output = output,
+            maxBytes = maxBytes,
+            onEntry = progress,
+            onProgress = null,
+        )
+    }
+
+    fun writeStreaming(
+        store: FileStore,
+        plans: List<ZipEntryPlan>,
+        output: OutputStream,
+        maxBytes: Long = MAX_BYTES,
+        onProgress: (ZipProgress) -> Unit = {},
+    ) {
+        writeInternal(
+            store = store,
+            plans = plans,
+            output = output,
+            maxBytes = maxBytes,
+            onEntry = null,
+            onProgress = onProgress,
+        )
+    }
+
+    private fun writeInternal(
+        store: FileStore,
+        plans: List<ZipEntryPlan>,
+        output: OutputStream,
+        maxBytes: Long,
+        onEntry: ((done: Int, total: Int, name: String) -> Unit)?,
+        onProgress: ((ZipProgress) -> Unit)?,
+    ) {
         if (plans.isEmpty()) {
             throw StoreException(400, "未有選擇")
         }
-        val zip = ZipOutputStream(NonClosingOutputStream(output))
-        val buffer = ByteArray(8192)
+        val totalBytes = plans.sumOf { it.size.coerceAtLeast(0L) }
+        val totalEntries = plans.size
+        val buffered = BufferedOutputStream(NonClosingOutputStream(output), STREAM_BUFFER_SIZE)
+        val zip = ZipOutputStream(buffered)
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
         var actual = 0L
         var aborted = false
+        var lastEmitNs = 0L
         try {
             plans.forEachIndexed { index, plan ->
-                progress(index + 1, plans.size, plan.archiveName)
+                val doneEntries = index + 1
+                onEntry?.invoke(doneEntries, totalEntries, plan.archiveName)
+                if (onProgress != null) {
+                    val pct = percent(actual, totalBytes, index, totalEntries).coerceAtMost(99)
+                    onProgress(ZipProgress(doneEntries, totalEntries, actual, totalBytes, pct, plan.archiveName))
+                    lastEmitNs = System.nanoTime()
+                }
                 val entry = ZipEntry(plan.archiveName)
                 if (plan.directory) {
                     entry.method = ZipEntry.STORED
@@ -86,6 +194,15 @@ object ZipPack {
                     zip.putNextEntry(entry)
                     zip.closeEntry()
                 } else {
+                    // Single-pass streaming: skip deflation CPU for already-compressed media,
+                    // and use BEST_SPEED for compressible text/documents.
+                    zip.setLevel(
+                        if (isAlreadyCompressed(plan.archiveName)) {
+                            Deflater.NO_COMPRESSION
+                        } else {
+                            Deflater.BEST_SPEED
+                        },
+                    )
                     entry.method = ZipEntry.DEFLATED
                     zip.putNextEntry(entry)
                     store.openRead(plan.mountId, plan.relative).use { input ->
@@ -108,10 +225,26 @@ object ZipPack {
                                 throw StoreException(413, "總大小超過上限")
                             }
                             zip.write(buffer, 0, count)
+                            if (onProgress != null) {
+                                val now = System.nanoTime()
+                                if (now - lastEmitNs >= 80_000_000L) {
+                                    lastEmitNs = now
+                                    val pct = percent(actual, totalBytes, doneEntries, totalEntries).coerceAtMost(99)
+                                    onProgress(
+                                        ZipProgress(doneEntries, totalEntries, actual, totalBytes, pct, plan.archiveName),
+                                    )
+                                }
+                            }
                         }
                     }
                     zip.closeEntry()
                 }
+            }
+            zip.finish()
+            buffered.flush()
+            if (onProgress != null) {
+                val finalTotal = if (totalBytes > 0L) maxOf(totalBytes, actual) else actual
+                onProgress(ZipProgress(totalEntries, totalEntries, actual, finalTotal, 100, ""))
             }
         } catch (error: StoreException) {
             aborted = true
@@ -165,6 +298,23 @@ object ZipPack {
             return 0L
         }
         return size
+    }
+
+    private fun uniqueName(candidate: String, used: MutableSet<String>): String {
+        if (used.add(candidate)) {
+            return candidate
+        }
+        val dot = candidate.lastIndexOf('.')
+        val stem = if (dot > 0) candidate.substring(0, dot) else candidate
+        val ext = if (dot > 0) candidate.substring(dot) else ""
+        var suffix = 2
+        while (true) {
+            val next = "${stem}_$suffix$ext"
+            if (used.add(next)) {
+                return next
+            }
+            suffix += 1
+        }
     }
 
     private fun fillDirectory(

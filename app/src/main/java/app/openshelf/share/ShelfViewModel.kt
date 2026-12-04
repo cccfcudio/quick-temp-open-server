@@ -318,6 +318,14 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
         publishArranged()
     }
 
+    fun toggleSelectingMode() {
+        if (selectingState.value) {
+            clearSelection()
+        } else {
+            selectingState.value = true
+        }
+    }
+
     fun startSelect(name: String) {
         selectingState.value = true
         selectionState.value = selectionState.value + name
@@ -330,9 +338,6 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
             selectionState.value + name
         }
         selectionState.value = next
-        if (next.isEmpty()) {
-            selectingState.value = false
-        }
     }
 
     fun selectAll() {
@@ -407,13 +412,34 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
 
     fun zipSelected() {
         val location = screenState.value as? ShelfScreen.Browser ?: return
-        val mountId = location.mountId ?: return
         val names = selectionState.value.toList()
         if (names.isEmpty()) {
             messageState.value = getApplication<Application>().getString(R.string.download_none)
             return
         }
+        val mountId = location.mountId
+        if (mountId == null) {
+            val label = if (names.size == 1) {
+                prefs.currentMounts().firstOrNull { it.id == names[0] }?.displayName ?: names[0]
+            } else {
+                "folders-${names.size}"
+            }
+            startZip(ZipRequest("", "", emptyList(), label, mountIds = names))
+            return
+        }
         startZip(ZipRequest(mountId, location.relative, names, folderLabel(location)))
+    }
+
+    fun zipMount(mountId: String) {
+        val label = prefs.currentMounts().firstOrNull { it.id == mountId }?.displayName ?: mountId
+        startZip(ZipRequest(mountId, "", emptyList(), label))
+    }
+
+    fun zipSubfolder(name: String) {
+        val location = screenState.value as? ShelfScreen.Browser ?: return
+        val mountId = location.mountId ?: return
+        val relative = if (location.relative.isEmpty()) name else "${location.relative}/$name"
+        startZip(ZipRequest(mountId, relative, emptyList(), name))
     }
 
     fun downloadFile(name: String) {
@@ -421,7 +447,24 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun downloadSelected() {
-        startDownload(selectionState.value.toList())
+        val location = screenState.value as? ShelfScreen.Browser ?: return
+        val selected = selectionState.value.toList()
+        if (selected.isEmpty()) {
+            messageState.value = getApplication<Application>().getString(R.string.download_none)
+            return
+        }
+        if (location.mountId == null) {
+            zipSelected()
+            return
+        }
+        val hasFolder = cachedRows.any { row ->
+            row is BrowserRow.EntryRow && row.entry.directory && row.entry.name in selectionState.value
+        }
+        if (hasFolder) {
+            zipSelected()
+            return
+        }
+        startDownload(selected)
     }
 
     fun consumeDownload() {
@@ -528,13 +571,13 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val rows = arrangeRows(location, cachedRows, listingState.value)
-        val allowed = rows.mapNotNull { row ->
-            (row as? BrowserRow.EntryRow)?.entry?.name
+        val allowed = rows.map { row ->
+            when (row) {
+                is BrowserRow.MountRow -> row.id
+                is BrowserRow.EntryRow -> row.entry.name
+            }
         }.toSet()
         selectionState.value = selectionState.value.intersect(allowed)
-        if (selectionState.value.isEmpty()) {
-            selectingState.value = false
-        }
         val window = Listing.window(rows, pageState.value, listingState.value.pageSize)
         if (pageState.value != window.page) {
             pageState.value = window.page
@@ -571,7 +614,12 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun visibleNames(): Set<String> {
         val ready = browserState.value as? BrowserLoad.Ready ?: return emptySet()
-        return ready.rows.mapNotNull { row -> (row as? BrowserRow.EntryRow)?.entry?.name }.toSet()
+        return ready.rows.map { row ->
+            when (row) {
+                is BrowserRow.MountRow -> row.id
+                is BrowserRow.EntryRow -> row.entry.name
+            }
+        }.toSet()
     }
 
     private fun startDownload(names: List<String>) {

@@ -9,13 +9,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -29,6 +31,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.openshelf.R
 import app.openshelf.core.browse.FileKind
@@ -56,6 +60,7 @@ fun BrowserScreen(
     folder: String,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
+    onToggleSelecting: () -> Unit,
     onOpen: (BrowserRow) -> Unit,
     onOptions: (ListingOptions) -> Unit,
     onPage: (Int) -> Unit,
@@ -68,6 +73,7 @@ fun BrowserScreen(
     onSharePaths: () -> Unit,
     onZipSelected: () -> Unit,
     onZipFolder: () -> Unit,
+    onZipFolderRow: (BrowserRow) -> Unit,
     onDownload: (String) -> Unit,
     onDownloadSelected: () -> Unit,
 ) {
@@ -96,29 +102,24 @@ fun BrowserScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(onClick = onBack) { Text(stringResource(R.string.back)) }
-            Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Text(
+                title,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            TextButton(onClick = onToggleSelecting) {
+                Text(stringResource(if (selecting) R.string.select_done else R.string.select_mode))
+            }
             TextButton(onClick = onRefresh) { Text(stringResource(R.string.refresh)) }
         }
         ListingControls(options, fileTools, onOptions, onZipFolder)
-        if (zip is ZipPhase.Running) {
-            val text = if (zip.total <= 0) {
-                stringResource(R.string.zip_preparing)
-            } else {
-                stringResource(R.string.zip_running, zip.done, zip.total)
-            }
-            JobBanner(text)
-        }
-        if (download is DownloadPhase.Running) {
-            val text = if (download.total <= 0) {
-                stringResource(R.string.download_preparing)
-            } else {
-                stringResource(R.string.download_running, download.done, download.total) + " " + download.name
-            }
-            JobBanner(text)
-        }
+        TransferProgressBanners(zip = zip, download = download)
         if (selecting) {
             SelectionBar(
                 count = selection.size,
+                fileTools = fileTools,
                 onSelectAll = onSelectAll,
                 onClear = onClearSelection,
                 onDelete = { if (selection.isNotEmpty()) confirmDelete = true },
@@ -151,14 +152,16 @@ fun BrowserScreen(
                     else -> {
                         LazyColumn(Modifier.fillMaxSize()) {
                             items(load.rows, key = { rowKey(it) }) { row ->
+                                val key = selectionKey(row)
                                 BrowserLine(
                                     row = row,
                                     selecting = selecting,
-                                    selected = row is BrowserRow.EntryRow && row.entry.name in selection,
+                                    selected = key in selection,
                                     onOpen = onOpen,
                                     onStartSelect = onStartSelect,
                                     onToggleSelect = onToggleSelect,
                                     onDownload = onDownload,
+                                    onZipFolderRow = onZipFolderRow,
                                     mountId = mountId,
                                     folder = folder,
                                 )
@@ -169,6 +172,54 @@ fun BrowserScreen(
             }
         }
     }
+}
+
+@Composable
+fun TransferProgressBanners(zip: ZipPhase, download: DownloadPhase) {
+    if (zip is ZipPhase.Running) {
+        val label = if (zip.total <= 0) {
+            stringResource(R.string.zip_preparing)
+        } else {
+            stringResource(R.string.zip_running_pct, zip.percent, zip.done, zip.total)
+        }
+        val detail = buildProgressDetail(zip.doneBytes, zip.totalBytes, zip.name)
+        JobProgressBanner(
+            label = label,
+            percent = zip.percent,
+            indeterminate = zip.total <= 0,
+            detail = detail,
+        )
+    }
+    if (download is DownloadPhase.Running) {
+        val label = if (download.total <= 0) {
+            stringResource(R.string.download_preparing)
+        } else {
+            stringResource(R.string.download_running_pct, download.percent, download.done, download.total)
+        }
+        val detail = buildProgressDetail(download.doneBytes, download.totalBytes, download.name)
+        JobProgressBanner(
+            label = label,
+            percent = download.percent,
+            indeterminate = download.total <= 0,
+            detail = detail,
+        )
+    }
+}
+
+private fun buildProgressDetail(doneBytes: Long, totalBytes: Long, name: String): String {
+    val parts = ArrayList<String>(2)
+    if (doneBytes > 0L || totalBytes > 0L) {
+        val sizePart = if (totalBytes > 0L) {
+            "${TextFormat.size(doneBytes)} / ${TextFormat.size(totalBytes)}"
+        } else {
+            TextFormat.size(doneBytes)
+        }
+        parts.add(sizePart)
+    }
+    if (name.isNotBlank()) {
+        parts.add(name)
+    }
+    return parts.joinToString(" · ")
 }
 
 @Composable
@@ -226,15 +277,16 @@ private fun ListingControls(
         Row(
             Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             for (size in intArrayOf(20, 50, 100)) {
                 Choice(size.toString(), Listing.normalizePageSize(options.pageSize) == size) {
                     onOptions(options.copy(pageSize = size))
                 }
             }
-        }
-        if (fileTools) {
-            TextButton(onClick = onZipFolder) { Text(stringResource(R.string.zip_folder)) }
+            if (fileTools) {
+                TextButton(onClick = onZipFolder) { Text(stringResource(R.string.zip_folder)) }
+            }
         }
         OutlinedTextField(
             value = options.query,
@@ -277,20 +329,65 @@ private fun Choice(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun JobBanner(text: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+private fun JobProgressBanner(
+    label: String,
+    percent: Int,
+    indeterminate: Boolean,
+    detail: String,
+) {
+    val clamped = percent.coerceIn(0, 100)
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
-        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-        Text(text, color = MaterialTheme.colorScheme.primary)
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    label,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "$clamped%",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            if (indeterminate) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(
+                    progress = { clamped / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (detail.isNotEmpty()) {
+                Text(
+                    detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
 @Composable
 private fun SelectionBar(
     count: Int,
+    fileTools: Boolean,
     onSelectAll: () -> Unit,
     onClear: () -> Unit,
     onDelete: () -> Unit,
@@ -304,17 +401,22 @@ private fun SelectionBar(
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(stringResource(R.string.selected_count, count), modifier = Modifier.padding(horizontal = 8.dp))
+        Text(stringResource(R.string.selected_count, count), modifier = Modifier.padding(horizontal = 6.dp))
+        Button(onClick = onZip, enabled = count > 0) { Text(stringResource(R.string.zip_selected)) }
+        if (fileTools) {
+            TextButton(onClick = onDownload, enabled = count > 0) { Text(stringResource(R.string.download_selected)) }
+        }
         TextButton(onClick = onSelectAll) { Text(stringResource(R.string.select_all)) }
         TextButton(onClick = onClear) { Text(stringResource(R.string.clear_selection)) }
-        TextButton(onClick = onDelete, enabled = count > 0) { Text(stringResource(R.string.delete_selected)) }
-        TextButton(onClick = onDownload, enabled = count > 0) { Text(stringResource(R.string.download_selected)) }
-        TextButton(onClick = onZip, enabled = count > 0) { Text(stringResource(R.string.zip_selected)) }
-        TextButton(onClick = onCopy, enabled = count > 0) { Text(stringResource(R.string.copy_paths)) }
-        TextButton(onClick = onShare, enabled = count > 0) { Text(stringResource(R.string.share_paths)) }
+        if (fileTools) {
+            TextButton(onClick = onDelete, enabled = count > 0) { Text(stringResource(R.string.delete_selected)) }
+            TextButton(onClick = onCopy, enabled = count > 0) { Text(stringResource(R.string.copy_paths)) }
+            TextButton(onClick = onShare, enabled = count > 0) { Text(stringResource(R.string.share_paths)) }
+        }
     }
 }
 
@@ -327,18 +429,23 @@ private fun BrowserLine(
     onStartSelect: (String) -> Unit,
     onToggleSelect: (String) -> Unit,
     onDownload: (String) -> Unit,
+    onZipFolderRow: (BrowserRow) -> Unit,
     mountId: String?,
     folder: String,
 ) {
     val name: String
     val detail: String
+    val key = selectionKey(row)
+    val isFolder: Boolean
     when (row) {
         is BrowserRow.MountRow -> {
             name = row.name
             detail = stringResource(R.string.folder)
+            isFolder = true
         }
         is BrowserRow.EntryRow -> {
             name = row.entry.name
+            isFolder = row.entry.directory
             val whenText = TextFormat.clock(row.entry.modifiedEpochMs)
             detail = if (row.entry.directory) {
                 if (whenText.isEmpty()) stringResource(R.string.folder) else stringResource(R.string.folder) + " · " + whenText
@@ -354,10 +461,10 @@ private fun BrowserLine(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (selecting && row is BrowserRow.EntryRow) {
+        if (selecting) {
             Checkbox(
                 checked = selected,
-                onCheckedChange = { onToggleSelect(row.entry.name) },
+                onCheckedChange = { onToggleSelect(key) },
             )
         }
         FileThumb(mountId = mountId, folder = folder, row = row)
@@ -367,21 +474,14 @@ private fun BrowserLine(
                 .weight(1f)
                 .pointerInput(row, selecting) {
                     detectTapGestures(
-                        onLongPress = {
-                            if (row is BrowserRow.EntryRow) {
-                                onStartSelect(row.entry.name)
-                            }
-                        },
+                        onLongPress = { onStartSelect(key) },
                         onTap = {
-                            when (row) {
-                                is BrowserRow.MountRow -> onOpen(row)
-                                is BrowserRow.EntryRow -> if (selecting) {
-                                    onToggleSelect(row.entry.name)
-                                } else if (row.entry.directory) {
-                                    onOpen(row)
-                                } else {
-                                    onStartSelect(row.entry.name)
-                                }
+                            if (selecting) {
+                                onToggleSelect(key)
+                            } else if (isFolder) {
+                                onOpen(row)
+                            } else {
+                                onStartSelect(key)
                             }
                         },
                     )
@@ -391,12 +491,23 @@ private fun BrowserLine(
             Text(label)
             Text(detail, style = MaterialTheme.typography.bodySmall)
         }
-        if (fileName != null) {
-            TextButton(onClick = { onDownload(fileName) }) {
-                Text(stringResource(R.string.download_file))
+        if (!selecting) {
+            if (fileName != null) {
+                TextButton(onClick = { onDownload(fileName) }) {
+                    Text(stringResource(R.string.download_file))
+                }
+            } else if (isFolder) {
+                TextButton(onClick = { onZipFolderRow(row) }) {
+                    Text(stringResource(R.string.zip_short))
+                }
             }
         }
     }
+}
+
+private fun selectionKey(row: BrowserRow): String = when (row) {
+    is BrowserRow.MountRow -> row.id
+    is BrowserRow.EntryRow -> row.entry.name
 }
 
 private fun rowKey(row: BrowserRow): String = when (row) {
