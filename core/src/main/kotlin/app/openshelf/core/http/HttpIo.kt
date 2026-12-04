@@ -92,10 +92,11 @@ internal class HttpReply(private val output: OutputStream) {
         contentType: String,
         extra: List<Pair<String, String>> = emptyList(),
         headOnly: Boolean = false,
+        onBytesSent: ((sent: Long, total: Long) -> Unit)? = null,
     ) {
         writeHead(status, length, contentType, extra)
         if (!headOnly && length > 0L) {
-            copyLimited(body, output, length)
+            copyLimited(body, output, length, onBytesSent)
         }
         output.flush()
     }
@@ -111,6 +112,7 @@ internal class HttpReply(private val output: OutputStream) {
         headOnly: Boolean = false,
         rangeHeader: String? = null,
         emptyError: String? = null,
+        onBytesSent: ((sent: Long, total: Long) -> Unit)? = null,
     ) {
         val total = content.length
         if (total == 0L && emptyError != null) {
@@ -132,14 +134,14 @@ internal class HttpReply(private val output: OutputStream) {
                 val headers = withRanges + ("Content-Range" to "bytes ${range.start}-${range.end}/$total")
                 writeHead(206, length, contentType, headers)
                 if (!headOnly && length > 0L) {
-                    copySeekable(content, range.start, length, output)
+                    copySeekable(content, range.start, length, output, onBytesSent)
                 }
                 output.flush()
             }
             ByteRangeResult.None -> {
                 writeHead(200, total, contentType, withRanges)
                 if (!headOnly && total > 0L) {
-                    copySeekable(content, 0L, total, output)
+                    copySeekable(content, 0L, total, output, onBytesSent)
                 }
                 output.flush()
             }
@@ -158,6 +160,7 @@ internal class HttpReply(private val output: OutputStream) {
         headOnly: Boolean = false,
         declaredLength: Long = -1L,
         emptyError: String? = null,
+        onBytesSent: ((sent: Long, total: Long) -> Unit)? = null,
     ) {
         if (headOnly) {
             sendStream(200, input, declaredLength.coerceAtLeast(0L), contentType, extra, true)
@@ -199,16 +202,22 @@ internal class HttpReply(private val output: OutputStream) {
             }
             if (!overflow) {
                 temp.inputStream().use { staged ->
-                    sendStream(200, staged, total, contentType, extra, false)
+                    sendStream(200, staged, total, contentType, extra, false, onBytesSent)
                 }
                 return
             }
+            val expectedTotal = if (declaredLength > total) declaredLength else 0L
+            var sentTotal = 0L
             openChunked(200, contentType, extra).use { chunked ->
-                temp.inputStream().use { staged -> copyFully(staged, chunked) }
+                temp.inputStream().use { staged ->
+                    sentTotal += copyFully(staged, chunked, sentTotal, expectedTotal, onBytesSent)
+                }
                 if (pendingLength > 0) {
                     chunked.write(pending, 0, pendingLength)
+                    sentTotal += pendingLength
+                    onBytesSent?.invoke(sentTotal, expectedTotal)
                 }
-                copyFully(input, chunked)
+                copyFully(input, chunked, sentTotal, expectedTotal, onBytesSent)
             }
         } finally {
             temp.delete()
@@ -230,7 +239,7 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("Content-Type: ").append(contentType).append("\r\n")
         head.append("Transfer-Encoding: chunked\r\n")
         head.append("Connection: close\r\n")
-        head.append("Server: QuickTempOpenServer/0.1.13\r\n")
+        head.append("Server: QuickTempOpenServer/0.1.14\r\n")
         head.append("Referrer-Policy: no-referrer\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
         if (extra.none { it.first.equals("Cache-Control", ignoreCase = true) }) {
@@ -252,7 +261,7 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("Content-Type: ").append(contentType).append("\r\n")
         head.append("Content-Length: ").append(length).append("\r\n")
         head.append("Connection: close\r\n")
-        head.append("Server: QuickTempOpenServer/0.1.13\r\n")
+        head.append("Server: QuickTempOpenServer/0.1.14\r\n")
         head.append("Referrer-Policy: no-referrer\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
         if (extra.none { it.first.equals("Cache-Control", ignoreCase = true) }) {
@@ -537,13 +546,21 @@ private object EmptyBody : InputStream() {
 }
 
 private const val MEASURE_LIMIT: Long = 64L * 1024L * 1024L
-private const val STREAM_BUFFER_SIZE: Int = 32 * 1024
+private const val STREAM_BUFFER_SIZE: Int = 64 * 1024
 
-private fun copySeekable(content: SeekableContent, start: Long, length: Long, output: OutputStream) {
+private fun copySeekable(
+    content: SeekableContent,
+    start: Long,
+    length: Long,
+    output: OutputStream,
+    onBytesSent: ((sent: Long, total: Long) -> Unit)? = null,
+) {
     val buffer = ByteArray(STREAM_BUFFER_SIZE)
     var position = start
     var remaining = length
+    var sent = 0L
     var zeros = 0
+    var lastEmitNs = 0L
     while (remaining > 0L) {
         val want = minOf(buffer.size.toLong(), remaining).toInt()
         val count = content.readAt(position, buffer, 0, want)
@@ -560,13 +577,28 @@ private fun copySeekable(content: SeekableContent, start: Long, length: Long, ou
         output.write(buffer, 0, count)
         position += count
         remaining -= count
+        sent += count
+        if (onBytesSent != null) {
+            val now = System.nanoTime()
+            if (remaining == 0L || now - lastEmitNs >= 80_000_000L) {
+                lastEmitNs = now
+                onBytesSent(sent, length)
+            }
+        }
     }
 }
 
-private fun copyLimited(input: InputStream, output: OutputStream, length: Long) {
+private fun copyLimited(
+    input: InputStream,
+    output: OutputStream,
+    length: Long,
+    onBytesSent: ((sent: Long, total: Long) -> Unit)? = null,
+) {
     val buffer = ByteArray(STREAM_BUFFER_SIZE)
     var remaining = length
+    var sent = 0L
     var zeros = 0
+    var lastEmitNs = 0L
     while (remaining > 0L) {
         val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
         if (count < 0) {
@@ -581,16 +613,32 @@ private fun copyLimited(input: InputStream, output: OutputStream, length: Long) 
         zeros = 0
         output.write(buffer, 0, count)
         remaining -= count
+        sent += count
+        if (onBytesSent != null) {
+            val now = System.nanoTime()
+            if (remaining == 0L || now - lastEmitNs >= 80_000_000L) {
+                lastEmitNs = now
+                onBytesSent(sent, length)
+            }
+        }
     }
 }
 
-private fun copyFully(input: InputStream, output: OutputStream) {
+private fun copyFully(
+    input: InputStream,
+    output: OutputStream,
+    alreadySent: Long = 0L,
+    expectedTotal: Long = 0L,
+    onBytesSent: ((sent: Long, total: Long) -> Unit)? = null,
+): Long {
     val buffer = ByteArray(STREAM_BUFFER_SIZE)
+    var sent = 0L
     var zeros = 0
+    var lastEmitNs = 0L
     while (true) {
         val count = input.read(buffer)
         if (count < 0) {
-            return
+            return sent
         }
         if (count == 0) {
             if (++zeros > 8) {
@@ -600,5 +648,13 @@ private fun copyFully(input: InputStream, output: OutputStream) {
         }
         zeros = 0
         output.write(buffer, 0, count)
+        sent += count
+        if (onBytesSent != null) {
+            val now = System.nanoTime()
+            if (now - lastEmitNs >= 80_000_000L) {
+                lastEmitNs = now
+                onBytesSent(alreadySent + sent, expectedTotal)
+            }
+        }
     }
 }

@@ -93,6 +93,40 @@ class ZipPackTest {
         }
     }
 
+    @Test
+    fun streamingProgressAndMultiMountPackWork() {
+        val dirA = Files.createTempDirectory("openshelf-zip-a").toFile()
+        val dirB = Files.createTempDirectory("openshelf-zip-b").toFile()
+        try {
+            File(dirA, "photo.jpg").writeBytes(ByteArray(128) { it.toByte() })
+            File(dirB, "notes.txt").writeText("hello multi mount")
+            val store = DirectoryFileStore(
+                listOf(
+                    DirectoryFileStore.Root("m1", "Photos", dirA),
+                    DirectoryFileStore.Root("m2", "Photos", dirB),
+                ),
+            )
+            assertTrue(ZipPack.isAlreadyCompressed("photo.jpg"))
+            assertTrue(ZipPack.isAlreadyCompressed("clip.MP4"))
+            assertTrue(!ZipPack.isAlreadyCompressed("notes.txt"))
+
+            val plans = ZipPack.planMounts(store, listOf("m1", "m2"))
+            val out = ByteArrayOutputStream()
+            val percentages = ArrayList<Int>()
+            ZipPack.writeStreaming(store, plans, out) { progress ->
+                percentages.add(progress.percent)
+            }
+            assertTrue(percentages.isNotEmpty())
+            assertEquals(100, percentages.last())
+            val entries = readZip(out.toByteArray())
+            assertTrue(entries.containsKey("Photos/photo.jpg"))
+            assertEquals("hello multi mount", entries["Photos_2/notes.txt"])
+        } finally {
+            dirA.deleteRecursively()
+            dirB.deleteRecursively()
+        }
+    }
+
     private fun readZip(body: ByteArray): Map<String, String> {
         val found = LinkedHashMap<String, String>()
         ZipInputStream(body.inputStream()).use { zip ->

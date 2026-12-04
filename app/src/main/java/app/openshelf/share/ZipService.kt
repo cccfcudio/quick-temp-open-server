@@ -94,13 +94,15 @@ class ZipService : Service() {
 
     private fun pack(request: ZipRequest): String {
         val store = AndroidFileStore(this) { (application as OpenShelfApp).prefs.currentMounts() }
-        val plans = if (request.names.isEmpty()) {
-            ZipPack.planTree(store, request.mountId, request.relative)
-        } else {
-            val paths = request.names.map { name ->
-                if (request.relative.isEmpty()) name else "${request.relative}/$name"
+        val plans = when {
+            request.mountIds.isNotEmpty() -> ZipPack.planMounts(store, request.mountIds)
+            request.names.isEmpty() -> ZipPack.planTree(store, request.mountId, request.relative)
+            else -> {
+                val paths = request.names.map { name ->
+                    if (request.relative.isEmpty()) name else "${request.relative}/$name"
+                }
+                ZipPack.planSelection(store, request.mountId, paths)
             }
-            ZipPack.planSelection(store, request.mountId, paths)
         }
         val fileName = uniqueName(request.label)
         if (Build.VERSION.SDK_INT >= 29) {
@@ -157,12 +159,26 @@ class ZipService : Service() {
         plans: List<ZipEntryPlan>,
         stream: OutputStream,
     ) {
+        val manager = getSystemService(NotificationManager::class.java)
+        var lastNotifiedPct = -1
+        var lastNotifyNs = 0L
         stream.use { output ->
-            ZipPack.write(store, plans, output) { done, total, name ->
-                ZipHub.update(done, total, name)
-                val text = getString(R.string.zip_running, done, total)
-                val manager = getSystemService(NotificationManager::class.java)
-                manager.notify(NOTIFICATION_ID, buildNotification(text, done, total, ongoing = true))
+            ZipPack.writeStreaming(store, plans, output) { progress ->
+                ZipHub.update(
+                    done = progress.doneEntries,
+                    total = progress.totalEntries,
+                    name = progress.name,
+                    percent = progress.percent,
+                    doneBytes = progress.doneBytes,
+                    totalBytes = progress.totalBytes,
+                )
+                val now = System.nanoTime()
+                if (progress.percent != lastNotifiedPct && (now - lastNotifyNs >= 250_000_000L || progress.percent == 100)) {
+                    lastNotifiedPct = progress.percent
+                    lastNotifyNs = now
+                    val text = getString(R.string.zip_running_pct, progress.percent, progress.doneEntries, progress.totalEntries)
+                    manager.notify(NOTIFICATION_ID, buildNotification(text, progress.percent, 100, ongoing = true))
+                }
             }
         }
     }

@@ -19,6 +19,8 @@ import app.openshelf.OpenShelfApp
 import app.openshelf.R
 import app.openshelf.core.http.mimeFor
 import app.openshelf.core.store.StoreException
+import app.openshelf.core.zip.ZipPack
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -92,7 +94,7 @@ class DownloadService : Service() {
 
     private fun copyAll(request: DownloadRequest): String {
         val store = AndroidFileStore(this) { (application as OpenShelfApp).prefs.currentMounts() }
-        val files = ArrayList<String>()
+        val files = ArrayList<Pair<String, Long>>()
         var folders = 0
         for (name in request.names) {
             val relative = childPath(request.relative, name)
@@ -103,7 +105,7 @@ class DownloadService : Service() {
             if (stat.directory) {
                 folders += 1
             } else {
-                files.add(name)
+                files.add(name to stat.size.coerceAtLeast(0L))
             }
         }
         if (files.isEmpty()) {
@@ -114,20 +116,37 @@ class DownloadService : Service() {
             }
             throw StoreException(400, message)
         }
+        val totalBytes = files.sumOf { it.second }
         val saved = ArrayList<String>()
         var failure: String? = null
-        files.forEachIndexed { index, name ->
-            DownloadHub.update(index + 1, files.size, name)
-            val text = getString(R.string.download_running, index + 1, files.size)
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.notify(NOTIFICATION_ID, buildNotification(text, index + 1, files.size, ongoing = true))
+        var copiedTotalBytes = 0L
+        val manager = getSystemService(NotificationManager::class.java)
+        var lastNotifiedPct = -1
+        var lastNotifyNs = 0L
+        fun publishProgress(doneFiles: Int, fileName: String, currentBytes: Long) {
+            val pct = ZipPack.percent(currentBytes, totalBytes, doneFiles, files.size)
+            DownloadHub.update(doneFiles, files.size, fileName, pct, currentBytes, totalBytes)
+            val now = System.nanoTime()
+            if (pct != lastNotifiedPct && (now - lastNotifyNs >= 250_000_000L || pct == 100)) {
+                lastNotifiedPct = pct
+                lastNotifyNs = now
+                val text = getString(R.string.download_running_pct, pct, doneFiles, files.size)
+                manager.notify(NOTIFICATION_ID, buildNotification(text, pct, 100, ongoing = true))
+            }
+        }
+        files.forEachIndexed { index, (name, _) ->
+            publishProgress(index + 1, name, copiedTotalBytes)
             try {
                 val relative = childPath(request.relative, name)
                 val fileName = uniqueName(name, index)
+                val onChunk: (Long) -> Unit = { delta ->
+                    copiedTotalBytes += delta
+                    publishProgress(index + 1, name, copiedTotalBytes)
+                }
                 if (Build.VERSION.SDK_INT >= 29) {
-                    writePublic(store, request.mountId, relative, fileName)
+                    writePublic(store, request.mountId, relative, fileName, onChunk)
                 } else {
-                    writeLegacy(store, request.mountId, relative, fileName)
+                    writeLegacy(store, request.mountId, relative, fileName, onChunk)
                 }
                 saved.add(fileName)
             } catch (error: Exception) {
@@ -149,7 +168,13 @@ class DownloadService : Service() {
     }
 
     @RequiresApi(29)
-    private fun writePublic(store: AndroidFileStore, mountId: String, relative: String, fileName: String) {
+    private fun writePublic(
+        store: AndroidFileStore,
+        mountId: String,
+        relative: String,
+        fileName: String,
+        onBytes: (Long) -> Unit,
+    ) {
         val resolver = contentResolver
         val values = ContentValues()
         values.put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -160,7 +185,7 @@ class DownloadService : Service() {
             ?: throw IOException(getString(R.string.download_failed))
         try {
             val stream = resolver.openOutputStream(uri) ?: throw IOException(getString(R.string.download_failed))
-            stream.use { output -> copyFile(store, mountId, relative, output) }
+            BufferedOutputStream(stream, 64 * 1024).use { output -> copyFile(store, mountId, relative, output, onBytes) }
             val done = ContentValues()
             done.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, done, null, null)
@@ -170,25 +195,44 @@ class DownloadService : Service() {
         }
     }
 
-    private fun writeLegacy(store: AndroidFileStore, mountId: String, relative: String, fileName: String) {
+    private fun writeLegacy(
+        store: AndroidFileStore,
+        mountId: String,
+        relative: String,
+        fileName: String,
+        onBytes: (Long) -> Unit,
+    ) {
         val directory = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: cacheDir
         directory.mkdirs()
         val file = File(directory, fileName)
         try {
-            file.outputStream().use { output -> copyFile(store, mountId, relative, output) }
+            BufferedOutputStream(file.outputStream(), 64 * 1024).use { output ->
+                copyFile(store, mountId, relative, output, onBytes)
+            }
         } catch (error: Exception) {
             file.delete()
             throw error
         }
     }
 
-    private fun copyFile(store: AndroidFileStore, mountId: String, relative: String, output: OutputStream) {
+    private fun copyFile(
+        store: AndroidFileStore,
+        mountId: String,
+        relative: String,
+        output: OutputStream,
+        onBytes: (Long) -> Unit,
+    ) {
         store.openRead(mountId, relative).use { input ->
-            val buffer = ByteArray(8192)
+            val buffer = ByteArray(64 * 1024)
             var zeros = 0
+            var pending = 0L
+            var lastEmitNs = 0L
             while (true) {
                 val count = input.read(buffer)
                 if (count < 0) {
+                    if (pending > 0L) {
+                        onBytes(pending)
+                    }
                     return
                 }
                 if (count == 0) {
@@ -199,6 +243,13 @@ class DownloadService : Service() {
                 }
                 zeros = 0
                 output.write(buffer, 0, count)
+                pending += count.toLong()
+                val now = System.nanoTime()
+                if (now - lastEmitNs >= 80_000_000L) {
+                    lastEmitNs = now
+                    onBytes(pending)
+                    pending = 0L
+                }
             }
         }
     }

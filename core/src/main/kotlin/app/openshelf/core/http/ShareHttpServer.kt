@@ -17,9 +17,7 @@ import app.openshelf.core.store.Paths
 import app.openshelf.core.store.StoreException
 import app.openshelf.core.zip.ZipEntryPlan
 import app.openshelf.core.zip.ZipPack
-import java.io.File
 import java.io.IOException
-import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -53,6 +51,7 @@ class ShareHttpServer(
     private val guard = AccessGuard(password, username, sessions)
     private val rateLimiter = AuthRateLimiter(maxFailures = maxAuthFailuresPerMinute)
     private val davLocks = DavLockManager()
+    private val transfers = TransferTracker()
     private val workers = ThreadPoolExecutor(
         8,
         32,
@@ -207,9 +206,11 @@ class ShareHttpServer(
             request.path == "/delete" && request.method == "POST" -> deleteForm(reply, request)
             request.path == "/batch" && request.method == "POST" -> batch(reply, request)
             request.path == "/zip" && request.method == "POST" -> zipSelection(reply, request)
+            request.path == "/zip-mounts" && request.method == "POST" -> zipMounts(reply, request)
             request.path == "/download" && request.method == "POST" -> downloadSelection(reply, request)
             request.path == "/zip" || request.path.startsWith("/zip/") -> zipFolder(reply, request)
             request.path == "/dav" || request.path.startsWith("/dav/") -> handleWebDav(reply, request, store, davLocks)
+            request.path == "/api/progress" && (request.method == "GET" || head) -> progressApi(reply, request, head)
             request.path.startsWith("/api/fs/") -> handleJsonApi(reply, request, store, port, head)
             else -> reply.send(404, "搵唔到".toByteArray(Charsets.UTF_8), TEXT)
         }
@@ -362,28 +363,70 @@ class ShareHttpServer(
         }
     }
 
+    private fun progressApi(reply: HttpReply, request: HttpRequest, head: Boolean) {
+        val snap = transfers.snapshot(request.query["op"])
+        reply.send(200, transfers.toJson(snap), JSON, headOnly = head)
+    }
+
     private fun zipFolder(reply: HttpReply, request: HttpRequest) {
         if (request.method != "GET") {
             throw StoreException(405, "方法唔支援")
         }
-        val location = Paths.splitMountPath(request.path, "/zip/") ?: throw StoreException(404, "搵唔到")
-        val stat = store.stat(location.first, location.second) ?: throw StoreException(404, "搵唔到")
-        if (!stat.directory) {
-            throw StoreException(400, "唔係資料夾")
+        val opId = request.query["op"]
+        try {
+            val location = Paths.splitMountPath(request.path, "/zip/") ?: throw StoreException(404, "搵唔到")
+            val stat = store.stat(location.first, location.second) ?: throw StoreException(404, "搵唔到")
+            if (!stat.directory) {
+                throw StoreException(400, "唔係資料夾")
+            }
+            transfers.start(opId, 0, 0L, stat.name)
+            val plans = ZipPack.planTree(store, location.first, location.second)
+            sendZip(reply, stat.name, plans, opId)
+        } catch (error: Exception) {
+            transfers.fail(opId, error.message ?: "打包失敗")
+            throw error
         }
-        val plans = ZipPack.planTree(store, location.first, location.second)
-        sendZip(reply, stat.name, plans)
+    }
+
+    private fun zipMounts(reply: HttpReply, request: HttpRequest) {
+        val form = Paths.parseQueryAll(readSmallBody(request, 256 * 1024).toString(Charsets.UTF_8))
+        val opId = form["op"]?.lastOrNull() ?: request.query["op"]
+        try {
+            val mountIds = form["mount"].orEmpty().filter { Paths.isMountId(it) }.distinct()
+            if (mountIds.isEmpty()) {
+                throw StoreException(400, "未有選擇")
+            }
+            val label = if (mountIds.size == 1) {
+                store.mounts().firstOrNull { it.id == mountIds[0] }?.displayName ?: mountIds[0]
+            } else {
+                "folders-${mountIds.size}"
+            }
+            transfers.start(opId, 0, 0L, label)
+            val plans = ZipPack.planMounts(store, mountIds)
+            sendZip(reply, label, plans, opId)
+        } catch (error: Exception) {
+            transfers.fail(opId, error.message ?: "打包失敗")
+            throw error
+        }
     }
 
     private fun zipSelection(reply: HttpReply, request: HttpRequest) {
         val picked = selectedPaths(request)
-        val plans = ZipPack.planSelection(store, picked.mount, picked.paths)
-        val label = store.stat(picked.mount, picked.directory)?.name ?: picked.mount
-        sendZip(reply, label, plans)
+        val opId = picked.opId ?: request.query["op"]
+        try {
+            val label = store.stat(picked.mount, picked.directory)?.name ?: picked.mount
+            transfers.start(opId, picked.paths.size, 0L, label)
+            val plans = ZipPack.planSelection(store, picked.mount, picked.paths)
+            sendZip(reply, label, plans, opId)
+        } catch (error: Exception) {
+            transfers.fail(opId, error.message ?: "打包失敗")
+            throw error
+        }
     }
 
     private fun downloadSelection(reply: HttpReply, request: HttpRequest) {
         val picked = selectedPaths(request)
+        val opId = picked.opId ?: request.query["op"]
         val files = ArrayList<String>()
         val folders = ArrayList<String>()
         for (path in picked.paths) {
@@ -395,50 +438,62 @@ class ShareHttpServer(
             }
         }
         if (files.isEmpty()) {
+            transfers.fail(opId, "資料夾請用下載成個資料夾")
             throw StoreException(400, "資料夾請用下載成個資料夾")
         }
         if (files.size == 1 && folders.isEmpty()) {
-            val location = Paths.joinUrl("/raw", picked.mount, files[0]) + "?download=1"
+            val opSuffix = transfers.validId(opId)?.let { "&op=$it" } ?: ""
+            val location = Paths.joinUrl("/raw", picked.mount, files[0]) + "?download=1$opSuffix"
             reply.send(303, ByteArray(0), TEXT, listOf("Location" to location))
             return
         }
+        transfers.complete(opId, files.size, 0L)
         val back = Paths.joinUrl("/browse", picked.mount, picked.directory)
         val html = downloadReadyPage(picked.mount, files, folders, back)
         reply.send(200, html.toByteArray(Charsets.UTF_8), HTML, htmlHeaders())
     }
 
-    private fun sendZip(reply: HttpReply, label: String, plans: List<ZipEntryPlan>) {
-        val extra = listOf("Content-Disposition" to contentDisposition(ZipPack.downloadName(label), true))
+    private fun sendZip(reply: HttpReply, label: String, plans: List<ZipEntryPlan>, opId: String? = null) {
         val declared = plans.sumOf { it.size }
         if (declared > ZipPack.MAX_BYTES) {
             throw StoreException(413, "總大小超過上限")
         }
-        if (declared > ZIP_SPOOL_LIMIT) {
-            reply.openChunked(200, "application/zip", extra).use { output ->
-                ZipPack.write(store, plans, output)
-            }
-            return
-        }
-        val temp = File.createTempFile("openshelf-zip", ".zip")
+        val extra = listOf(
+            "Content-Disposition" to contentDisposition(ZipPack.downloadName(label), true),
+            "X-Total-Bytes" to declared.toString(),
+            "X-Total-Items" to plans.size.toString(),
+        )
+        transfers.start(opId, plans.size, declared, label)
+        var lastDoneBytes = 0L
         try {
-            temp.outputStream().use { raw ->
-                val unknownFile = plans.any { !it.directory && it.size <= 0L }
-                val output: OutputStream = if (unknownFile) {
-                    CappedOutputStream(raw, ZIP_SPOOL_LIMIT)
-                } else {
-                    raw
+            // Stream ZIP directly over HTTP chunked encoding with zero temp-file spooling.
+            reply.openChunked(200, "application/zip", extra).use { output ->
+                ZipPack.writeStreaming(store, plans, output) { progress ->
+                    lastDoneBytes = progress.doneBytes
+                    transfers.update(
+                        opId = opId,
+                        doneItems = progress.doneEntries,
+                        totalItems = progress.totalEntries,
+                        doneBytes = progress.doneBytes,
+                        totalBytes = progress.totalBytes,
+                        percent = progress.percent,
+                        name = progress.name,
+                    )
                 }
-                ZipPack.write(store, plans, output)
             }
-            temp.inputStream().use { input ->
-                reply.sendStream(200, input, temp.length(), "application/zip", extra, false)
-            }
-        } finally {
-            temp.delete()
+            transfers.complete(opId, plans.size, lastDoneBytes)
+        } catch (error: Exception) {
+            transfers.fail(opId, error.message ?: "打包失敗")
+            throw error
         }
     }
 
-    private data class Selection(val mount: String, val directory: String, val paths: List<String>)
+    private data class Selection(
+        val mount: String,
+        val directory: String,
+        val paths: List<String>,
+        val opId: String? = null,
+    )
 
     private fun selectedPaths(request: HttpRequest): Selection {
         val form = Paths.parseQueryAll(readSmallBody(request, 256 * 1024).toString(Charsets.UTF_8))
@@ -452,7 +507,7 @@ class ShareHttpServer(
         if (paths.isEmpty()) {
             throw StoreException(400, "未有選擇")
         }
-        return Selection(mount, directory, paths)
+        return Selection(mount, directory, paths, flat["op"])
     }
 
     private fun thumb(reply: HttpReply, request: HttpRequest, head: Boolean) {
@@ -509,32 +564,57 @@ class ShareHttpServer(
                     throw StoreException(400, "唔係檔案")
                 }
                 val forceDownload = request.query["download"] == "1"
+                val opId = request.query["op"]
                 val extra = listOf("Content-Disposition" to contentDisposition(stat.name, forceDownload))
                 val type = if (forceDownload) "application/octet-stream" else mimeFor(stat.name)
                 val emptyError = if (forceDownload) "呢個檔案係空嘅" else null
-                val seekable = store.openSeekable(location.first, location.second)
-                if (seekable != null) {
-                    seekable.use { content ->
-                        reply.sendSeekable(
-                            content = content,
-                            contentType = type,
-                            extra = extra,
-                            headOnly = head,
-                            rangeHeader = request.headers["range"],
-                            emptyError = emptyError,
-                        )
-                    }
+                val progressCallback: ((Long, Long) -> Unit)? = if (transfers.validId(opId) != null && !head) {
+                    transfers.start(opId, 1, stat.size.coerceAtLeast(0L), stat.name)
+                    ({ sent, total ->
+                        val pct = ZipPack.percent(sent, total, 0, 1).coerceAtMost(99)
+                        transfers.update(opId, 1, 1, sent, total, pct, stat.name)
+                    })
                 } else {
-                    store.openRead(location.first, location.second).use { input ->
-                        reply.deliverStream(
-                            input,
-                            type,
-                            extra,
-                            headOnly = head,
-                            declaredLength = stat.size,
-                            emptyError = emptyError,
-                        )
+                    null
+                }
+                try {
+                    val seekable = store.openSeekable(location.first, location.second)
+                    if (seekable != null) {
+                        seekable.use { content ->
+                            reply.sendSeekable(
+                                content = content,
+                                contentType = type,
+                                extra = extra,
+                                headOnly = head,
+                                rangeHeader = request.headers["range"],
+                                emptyError = emptyError,
+                                onBytesSent = progressCallback,
+                            )
+                            if (progressCallback != null) {
+                                transfers.complete(opId, 1, content.length)
+                            }
+                        }
+                    } else {
+                        store.openRead(location.first, location.second).use { input ->
+                            reply.deliverStream(
+                                input,
+                                type,
+                                extra,
+                                headOnly = head,
+                                declaredLength = stat.size,
+                                emptyError = emptyError,
+                                onBytesSent = progressCallback,
+                            )
+                            if (progressCallback != null) {
+                                transfers.complete(opId, 1, stat.size.coerceAtLeast(0L))
+                            }
+                        }
                     }
+                } catch (error: Exception) {
+                    if (progressCallback != null) {
+                        transfers.fail(opId, error.message ?: "下載失敗")
+                    }
+                    throw error
                 }
             }
             else -> throw StoreException(405, "方法唔支援")
@@ -627,7 +707,7 @@ class ShareHttpServer(
     private fun htmlHeaders(): List<Pair<String, String>> {
         return listOf(
             "Content-Security-Policy" to
-                "default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                "default-src 'none'; connect-src 'self'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         )
     }
 
@@ -690,40 +770,11 @@ class ShareHttpServer(
         return htmlHeaders() + ("Set-Cookie" to cookie)
     }
 
-    private class CappedOutputStream(
-        private val output: OutputStream,
-        private val max: Long,
-    ) : OutputStream() {
-        private var written: Long = 0L
-
-        override fun write(value: Int) {
-            count(1)
-            output.write(value)
-        }
-
-        override fun write(buffer: ByteArray, offset: Int, length: Int) {
-            count(length.toLong())
-            output.write(buffer, offset, length)
-        }
-
-        override fun flush() {
-            output.flush()
-        }
-
-        private fun count(amount: Long) {
-            written += amount
-            if (written > max) {
-                throw StoreException(413, "總大小超過上限")
-            }
-        }
-    }
-
     private fun authUsername(): String {
         return username().ifBlank { ShareDefaults.USERNAME }
     }
 
     private companion object {
         val BASIC = "WWW-Authenticate" to "Basic realm=\"Quick Temp Open Server\""
-        const val ZIP_SPOOL_LIMIT: Long = 256L * 1024L * 1024L
     }
 }

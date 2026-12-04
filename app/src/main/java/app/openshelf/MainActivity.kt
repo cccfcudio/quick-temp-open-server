@@ -307,6 +307,8 @@ class MainActivity : ComponentActivity() {
                                     password = password,
                                     port = port,
                                     share = share,
+                                    zip = zip,
+                                    download = download,
                                     batteryExempt = batteryExempt,
                                     onUsername = vm::setUsername,
                                     onPassword = vm::setPassword,
@@ -325,6 +327,7 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onAppShare = vm::mountAppShare,
                                     onRemove = vm::remove,
+                                    onZipMount = { vm.zipMount(it.id) },
                                     onStart = { beginStartShare() },
                                     onStop = vm::stopSharing,
                                     onStartTunnel = vm::startTunnel,
@@ -363,6 +366,7 @@ class MainActivity : ComponentActivity() {
                                         folder = current.relative,
                                         onBack = vm::goBack,
                                         onRefresh = vm::refreshBrowser,
+                                        onToggleSelecting = vm::toggleSelectingMode,
                                         onOpen = { row ->
                                             when (row) {
                                                 is BrowserRow.MountRow -> vm.openMount(row.id)
@@ -382,6 +386,12 @@ class MainActivity : ComponentActivity() {
                                         onSharePaths = vm::shareSelectedPaths,
                                         onZipSelected = vm::zipSelected,
                                         onZipFolder = vm::zipCurrentFolder,
+                                        onZipFolderRow = { row ->
+                                            when (row) {
+                                                is BrowserRow.MountRow -> vm.zipMount(row.id)
+                                                is BrowserRow.EntryRow -> vm.zipSubfolder(row.entry.name)
+                                            }
+                                        },
                                         onDownload = vm::downloadFile,
                                         onDownloadSelected = vm::downloadSelected,
                                     )
