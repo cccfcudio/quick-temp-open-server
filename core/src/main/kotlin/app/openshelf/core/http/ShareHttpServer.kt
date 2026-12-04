@@ -22,7 +22,6 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.net.URI
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
@@ -52,6 +51,9 @@ class ShareHttpServer(
     private val rateLimiter = AuthRateLimiter(maxFailures = maxAuthFailuresPerMinute)
     private val davLocks = DavLockManager()
     private val transfers = TransferTracker()
+
+    @Volatile
+    private var tunnelHost: String? = null
     private val workers = ThreadPoolExecutor(
         8,
         32,
@@ -64,6 +66,11 @@ class ShareHttpServer(
 
     fun invalidateSessions() {
         guard.clearSessions()
+    }
+
+    /** Public hostname currently printed by cloudflared, or null when the tunnel is down. */
+    fun setPublicTunnelHost(raw: String?) {
+        tunnelHost = CrossSite.publicHost(raw)
     }
 
     fun start() {
@@ -158,7 +165,9 @@ class ShareHttpServer(
                     if (auth == AuthOutcome.HEADER || auth == AuthOutcome.COOKIE) {
                         rateLimiter.recordSuccess(clientIp)
                     }
-                    if (auth == AuthOutcome.COOKIE && request.method == "POST" && isCrossSite(request)) {
+                    if (auth == AuthOutcome.COOKIE && request.method == "POST" &&
+                        CrossSite.isCrossSite(request.headers, socket.inetAddress?.hostAddress, tunnelHost)
+                    ) {
                         throw StoreException(403, "跨站請求已被拒絕")
                     }
                 }
@@ -447,7 +456,8 @@ class ShareHttpServer(
             reply.send(303, ByteArray(0), TEXT, listOf("Location" to location))
             return
         }
-        transfers.complete(opId, files.size, 0L)
+        // The HTML page only lists links. Marking the op done here painted 100%
+        // before any file byte moved.
         val back = Paths.joinUrl("/browse", picked.mount, picked.directory)
         val html = downloadReadyPage(picked.mount, files, folders, back)
         reply.send(200, html.toByteArray(Charsets.UTF_8), HTML, htmlHeaders())
@@ -571,7 +581,7 @@ class ShareHttpServer(
                 val progressCallback: ((Long, Long) -> Unit)? = if (transfers.validId(opId) != null && !head) {
                     transfers.start(opId, 1, stat.size.coerceAtLeast(0L), stat.name)
                     ({ sent, total ->
-                        val pct = ZipPack.percent(sent, total, 0, 1).coerceAtMost(99)
+                        val pct = ZipPack.percent(sent, total).coerceAtMost(99)
                         transfers.update(opId, 1, 1, sent, total, pct, stat.name)
                     })
                 } else {
@@ -740,28 +750,6 @@ class ShareHttpServer(
 
     private fun isHttps(request: HttpRequest): Boolean {
         return request.headers["x-forwarded-proto"]?.contains("https", ignoreCase = true) == true
-    }
-
-    private fun isCrossSite(request: HttpRequest): Boolean {
-        val fetchSite = request.headers["sec-fetch-site"]?.trim()?.lowercase()
-        if (fetchSite == "cross-site") {
-            return true
-        }
-        val origin = request.headers["origin"]?.trim() ?: return false
-        if (origin == "null") {
-            return true
-        }
-        val host = request.headers["host"]?.trim()?.lowercase() ?: return false
-        val originHost = try {
-            val uri = URI(origin)
-            val parsedHost = uri.host?.lowercase() ?: return true
-            val defaultPort = (uri.scheme.equals("https", ignoreCase = true) && uri.port == 443) ||
-                (uri.scheme.equals("http", ignoreCase = true) && uri.port == 80)
-            if (uri.port > 0 && !defaultPort) "$parsedHost:${uri.port}" else parsedHost
-        } catch (_: Exception) {
-            return true
-        }
-        return originHost != host
     }
 
     private fun listingHeaders(options: ListingOptions, secure: Boolean): List<Pair<String, String>> {

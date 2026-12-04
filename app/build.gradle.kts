@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Keep versionName in sync with PRODUCT_VERSION / Server header in core HttpIo.kt.
-        versionCode = 17
-        versionName = "0.1.16"
+        versionCode = 18
+        versionName = "0.1.17"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -53,7 +53,7 @@ android {
 }
 
 base {
-    archivesName.set("quick-temp-open-server-0.1.16")
+    archivesName.set("quick-temp-open-server-0.1.17")
 }
 
 dependencies {

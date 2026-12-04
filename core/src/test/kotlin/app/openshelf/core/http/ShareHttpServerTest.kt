@@ -250,7 +250,7 @@ class ShareHttpServerTest {
         withServer { server, _ ->
             val response = exchange(server.port, request("GET", "/healthz"))
             assertEquals(200, response.status)
-            assertEquals("QuickTempOpenServer/0.1.16", response.headers["server"])
+            assertEquals("QuickTempOpenServer/0.1.17", response.headers["server"])
             assertEquals("""{"ok":true}""", response.body.toString(Charsets.UTF_8))
         }
     }
@@ -961,6 +961,154 @@ class ShareHttpServerTest {
             dirA.deleteRecursively()
             dirB.deleteRecursively()
         }
+    }
+
+    @Test
+    fun cookiePackWorksForSameOriginNullAndTryCloudflareButRejectsCrossSite() {
+        withServer(password = "secret") { server, root ->
+            File(root, "a.txt").writeText("alpha-pack")
+            File(root, "b.txt").writeText("beta-pack")
+            val login = exchange(
+                server.port,
+                request(
+                    "POST",
+                    "/login",
+                    extra = listOf("X-Forwarded-Proto" to "https"),
+                    body = "password=secret&next=%2F".toByteArray(Charsets.UTF_8),
+                ),
+            )
+            assertEquals(302, login.status)
+            val cookie = (login.headers["set-cookie"] ?: error("missing set-cookie")).substringBefore(';')
+
+            val loginPage = exchange(server.port, request("GET", "/login"))
+            assertEquals("same-origin", loginPage.headers["referrer-policy"])
+            val loginHtml = loginPage.body.toString(Charsets.UTF_8)
+            assertTrue(loginHtml.contains("content=\"same-origin\""))
+            assertFalse(loginHtml.contains("no-referrer"))
+
+            val body = "mount=share&back=&path=a.txt&path=b.txt".toByteArray(Charsets.UTF_8)
+            val nullOrigin = postZip(server.port, cookie, body, listOf(
+                "Origin" to "null",
+                "Sec-Fetch-Site" to "same-origin",
+                "Accept" to "text/html",
+            ))
+            assertEquals(200, nullOrigin.status)
+            assertTrue(nullOrigin.body.size > 4 && nullOrigin.body[0] == 'P'.code.toByte())
+            assertFalse(nullOrigin.body.toString(Charsets.ISO_8859_1).contains("跨站請求已被拒絕"))
+
+            val publicHost = postZip(server.port, cookie, body, listOf(
+                "Host" to "name.trycloudflare.com",
+                "Origin" to "https://name.trycloudflare.com",
+                "Accept" to "text/html",
+            ))
+            assertEquals(200, publicHost.status)
+            assertEquals("alpha-pack", zipEntries(publicHost.body)["a.txt"])
+
+            server.setPublicTunnelHost("https://abc.trycloudflare.com")
+            val rewritten = postZip(server.port, cookie, body, listOf(
+                "Host" to "127.0.0.1:${server.port}",
+                "X-Forwarded-Host" to "abc.trycloudflare.com",
+                "Origin" to "https://abc.trycloudflare.com",
+                "Accept" to "text/html",
+            ))
+            assertEquals(200, rewritten.status)
+
+            val lan = postZip(server.port, cookie, body, listOf(
+                "Host" to "192.168.1.8:28765",
+                "Origin" to "http://192.168.1.8:28765",
+                "Accept" to "text/html",
+            ))
+            assertEquals(200, lan.status)
+
+            val evil = postZip(server.port, cookie, body, listOf(
+                "Host" to "192.168.1.8:28765",
+                "Origin" to "https://evil.example",
+                "Accept" to "text/html",
+            ))
+            assertEquals(403, evil.status)
+            val evilHtml = evil.body.toString(Charsets.UTF_8)
+            assertTrue(evilHtml.contains("跨站請求已被拒絕"))
+            assertTrue(evilHtml.contains("history.back()"))
+
+            val bareNull = postZip(server.port, cookie, body, listOf(
+                "Origin" to "null",
+                "Accept" to "text/html",
+            ))
+            assertEquals(403, bareNull.status)
+            assertTrue(bareNull.body.toString(Charsets.UTF_8).contains("跨站請求已被拒絕"))
+
+            val fetchCross = postZip(server.port, cookie, body, listOf(
+                "Sec-Fetch-Site" to "cross-site",
+                "Accept" to "text/html",
+            ))
+            assertEquals(403, fetchCross.status)
+            val crossHtml = fetchCross.body.toString(Charsets.UTF_8)
+            assertTrue(crossHtml.contains("跨站請求已被拒絕"))
+            assertTrue(crossHtml.contains("history.back()"))
+
+            val download = exchange(
+                server.port,
+                request(
+                    "POST",
+                    "/download",
+                    extra = listOf(
+                        "Cookie" to cookie,
+                        "Origin" to "http://192.168.1.8:28765",
+                        "Host" to "192.168.1.8:28765",
+                        "Accept" to "text/html",
+                    ),
+                    body = "mount=share&back=&path=a.txt&path=b.txt&op=opdl1".toByteArray(Charsets.UTF_8),
+                ),
+            )
+            assertEquals(200, download.status)
+            assertTrue(download.body.toString(Charsets.UTF_8).contains("a.txt"))
+            val progress = exchange(
+                server.port,
+                request("GET", "/api/progress?op=opdl1", auth = "secret"),
+            )
+            val progressJson = progress.body.toString(Charsets.UTF_8)
+            assertTrue(progressJson.contains("\"state\":\"pending\""))
+            assertFalse(progressJson.contains("\"state\":\"done\""))
+            assertFalse(progressJson.contains("\"percent\":100"))
+        }
+    }
+
+    @Test
+    fun lanClientCannotSpoofForwardedHostButLoopbackCan() {
+        val headers = mapOf(
+            "origin" to "https://abc.trycloudflare.com",
+            "host" to "192.168.1.5:28765",
+            "x-forwarded-host" to "abc.trycloudflare.com",
+        )
+        assertTrue(CrossSite.isCrossSite(headers, "192.168.1.5", "https://abc.trycloudflare.com"))
+        assertFalse(CrossSite.isCrossSite(headers, "127.0.0.1", "https://abc.trycloudflare.com"))
+        assertFalse(
+            CrossSite.isCrossSite(
+                mapOf(
+                    "origin" to "https://abc.trycloudflare.com",
+                    "host" to "127.0.0.1:28765",
+                ),
+                "127.0.0.1",
+                "abc.trycloudflare.com",
+            ),
+        )
+    }
+
+    private fun postZip(
+        port: Int,
+        cookie: String,
+        body: ByteArray,
+        extra: List<Pair<String, String>>,
+    ): RawHttp {
+        return exchange(
+            port,
+            request(
+                "POST",
+                "/zip",
+                extra = listOf("Cookie" to cookie) + extra,
+                body = body,
+            ),
+        )
     }
 
     private fun withServer(

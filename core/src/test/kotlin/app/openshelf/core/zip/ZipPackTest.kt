@@ -1,10 +1,15 @@
 package app.openshelf.core.zip
 
+import app.openshelf.core.model.FileEntry
+import app.openshelf.core.model.MountInfo
 import app.openshelf.core.store.DirectoryFileStore
+import app.openshelf.core.store.FileStore
 import app.openshelf.core.store.StoreException
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.file.Files
 import java.util.zip.ZipInputStream
 import org.junit.Assert.assertEquals
@@ -118,6 +123,8 @@ class ZipPackTest {
             }
             assertTrue(percentages.isNotEmpty())
             assertEquals(100, percentages.last())
+            assertEquals(0, ZipPack.percent(500L, 0L))
+            assertEquals(50, ZipPack.percent(50L, 100L))
             val entries = readZip(out.toByteArray())
             assertTrue(entries.containsKey("Photos/photo.jpg"))
             assertEquals("hello multi mount", entries["Photos_2/notes.txt"])
@@ -125,6 +132,90 @@ class ZipPackTest {
             dirA.deleteRecursively()
             dirB.deleteRecursively()
         }
+    }
+
+    @Test
+    fun streamingPercentFollowsPackedBytesAndStaysZeroWhenSizeIsUnknown() {
+        val root = Files.createTempDirectory("openshelf-zip-bytes").toFile()
+        try {
+            val payload = ByteArray(200 * 1024) { (it % 251).toByte() }
+            File(root, "clip.jpg").writeBytes(payload)
+            val store = DirectoryFileStore(listOf(DirectoryFileStore.Root("share", "分享夾", root)))
+            val plans = ZipPack.planSelection(store, "share", listOf("clip.jpg"))
+            val counting = CountingStream()
+            val seen = ArrayList<ZipProgress>()
+            val sizes = ArrayList<Int>()
+            ZipPack.writeStreaming(store, plans, counting, progressIntervalNs = 0L) { progress ->
+                seen.add(progress)
+                sizes.add(counting.total)
+            }
+            assertTrue(seen.size >= 3)
+            assertEquals(100, seen.last().percent)
+            var previous = 0L
+            var packedBeforeFinish = 0
+            for (index in seen.indices) {
+                val progress = seen[index]
+                assertTrue(progress.doneBytes >= previous)
+                previous = progress.doneBytes
+                if (index < seen.lastIndex) {
+                    assertTrue(progress.percent < 100)
+                    assertEquals(
+                        ZipPack.percent(progress.doneBytes, progress.totalBytes).coerceAtMost(99),
+                        progress.percent,
+                    )
+                    if (progress.doneBytes > 0L) {
+                        packedBeforeFinish = sizes[index]
+                    }
+                }
+            }
+            assertTrue(packedBeforeFinish > 0)
+            assertTrue(counting.total > packedBeforeFinish)
+
+            val unknown = ByteArray(80 * 1024) { 7 }
+            val blind = object : FileStore {
+                override fun mounts(): List<MountInfo> = emptyList()
+                override fun list(mountId: String, relativePath: String): List<FileEntry> = emptyList()
+                override fun stat(mountId: String, relativePath: String): FileEntry? = null
+                override fun openRead(mountId: String, relativePath: String): InputStream = ByteArrayInputStream(unknown)
+                override fun writeFile(mountId: String, relativePath: String, data: InputStream) = Unit
+                override fun delete(mountId: String, relativePath: String) = Unit
+                override fun mkdir(mountId: String, relativePath: String) = Unit
+                override fun move(mountId: String, fromRelative: String, toRelative: String, overwrite: Boolean) = Unit
+            }
+            val hidden = listOf(ZipEntryPlan("share", "mystery.bin", "mystery.bin", 0L, false))
+            val hiddenSeen = ArrayList<ZipProgress>()
+            ZipPack.writeStreaming(blind, hidden, ByteArrayOutputStream(), progressIntervalNs = 0L) { progress ->
+                hiddenSeen.add(progress)
+            }
+            assertTrue(hiddenSeen.size >= 2)
+            assertEquals(100, hiddenSeen.last().percent)
+            var grew = false
+            var lastBytes = 0L
+            for (index in 0 until hiddenSeen.lastIndex) {
+                assertEquals(0, hiddenSeen[index].percent)
+                if (hiddenSeen[index].doneBytes > lastBytes) {
+                    grew = true
+                }
+                lastBytes = hiddenSeen[index].doneBytes
+            }
+            assertTrue(grew)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private class CountingStream : OutputStream() {
+        var total: Int = 0
+            private set
+
+        override fun write(value: Int) {
+            total += 1
+        }
+
+        override fun write(buffer: ByteArray, offset: Int, length: Int) {
+            total += length
+        }
+
     }
 
     private fun readZip(body: ByteArray): Map<String, String> {

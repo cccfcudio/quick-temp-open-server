@@ -13,15 +13,23 @@ object TunnelTiming {
 
     /**
      * While cloudflared is still alive, retry 530 / 502 / 503 and DNS failures
-     * every few seconds until the public path actually answers.
+     * at once. A multi-second idle gap made a usable URL feel late even after
+     * the hostname was already printed. The probe itself stays short so a
+     * blackholed attempt cannot block the next one.
      */
-    const val CONFIRM_RETRY_MS = 3_000L
+    const val CONFIRM_RETRY_MS = 250L
+
+    /** Hard deadline for one confirmation GET /healthz. */
+    const val CONFIRM_PROBE_TIMEOUT_MS = 1_500
 
     /** Steady checks after the public path has been confirmed. */
     const val HEALTH_INTERVAL_MS = 60_000L
 
     /** Retry spacing after a confirmed tunnel becomes unreachable. */
     const val HEALTH_RETRY_MS = 15_000L
+
+    /** Post-confirm probe budget. 502 / 503 / 530 are still not healthy. */
+    const val MONITOR_PROBE_TIMEOUT_MS = 12_000
 }
 
 object TunnelFailurePolicy {

@@ -177,7 +177,17 @@ class ZipService : Service() {
                     lastNotifiedPct = progress.percent
                     lastNotifyNs = now
                     val text = getString(R.string.zip_running_pct, progress.percent, progress.doneEntries, progress.totalEntries)
-                    manager.notify(NOTIFICATION_ID, buildNotification(text, progress.percent, 100, ongoing = true))
+                    val spinning = progress.totalBytes <= 0L && progress.percent < 100
+                    manager.notify(
+                        NOTIFICATION_ID,
+                        buildNotification(
+                            text,
+                            progress.percent,
+                            if (spinning) 0 else 100,
+                            ongoing = true,
+                            indeterminate = spinning,
+                        ),
+                    )
                 }
             }
         }
@@ -203,7 +213,13 @@ class ZipService : Service() {
         manager.notify(DONE_ID, buildNotification(text, 0, 0, ongoing = false))
     }
 
-    private fun buildNotification(text: String, done: Int, total: Int, ongoing: Boolean): Notification {
+    private fun buildNotification(
+        text: String,
+        done: Int,
+        total: Int,
+        ongoing: Boolean,
+        indeterminate: Boolean = false,
+    ): Notification {
         val open = PendingIntent.getActivity(
             this,
             7,
@@ -218,8 +234,10 @@ class ZipService : Service() {
             .setOnlyAlertOnce(true)
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
-        if (ongoing && total > 0) {
-            builder.setProgress(total, done, false)
+        if (ongoing && indeterminate) {
+            builder.setProgress(0, 0, true)
+        } else if (ongoing && total > 0) {
+            builder.setProgress(total, done.coerceIn(0, total), false)
         }
         return builder.build()
     }

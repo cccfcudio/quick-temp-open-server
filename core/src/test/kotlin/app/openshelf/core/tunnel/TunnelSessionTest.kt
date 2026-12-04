@@ -241,14 +241,17 @@ class TunnelSessionTest {
     }
 
     @Test
-    fun startupTimeoutIsLongerThanTheOldThirtySeconds() {
+    fun confirmationRetriesQuicklyWithoutShorteningTheStartupTimeout() {
         assertTrue(TunnelTiming.STARTUP_TIMEOUT_MS > 30_000L)
         assertTrue(TunnelTiming.STARTUP_TIMEOUT_MS >= 90_000L)
         assertEquals(0L, TunnelTiming.CONFIRM_INITIAL_DELAY_MS)
-        assertTrue(TunnelTiming.CONFIRM_RETRY_MS in 2_000L..5_000L)
+        assertTrue(TunnelTiming.CONFIRM_RETRY_MS in 100L..500L)
+        assertTrue(TunnelTiming.CONFIRM_PROBE_TIMEOUT_MS in 500..2_000)
+        assertTrue(TunnelTiming.CONFIRM_PROBE_TIMEOUT_MS < 12_000)
         assertEquals(60_000L, TunnelTiming.HEALTH_INTERVAL_MS)
         assertTrue(TunnelTiming.HEALTH_INTERVAL_MS > TunnelTiming.CONFIRM_RETRY_MS)
         assertEquals(15_000L, TunnelTiming.HEALTH_RETRY_MS)
+        assertEquals(12_000, TunnelTiming.MONITOR_PROBE_TIMEOUT_MS)
     }
 
     @Test

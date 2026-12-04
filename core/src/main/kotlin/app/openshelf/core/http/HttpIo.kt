@@ -9,8 +9,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 
-internal const val PRODUCT_VERSION = "0.1.16"
+internal const val PRODUCT_VERSION = "0.1.17"
 internal const val SERVER_PRODUCT = "QuickTempOpenServer/$PRODUCT_VERSION"
+
+/** same-origin keeps a same-origin form POST's Origin intact. no-referrer turns it into the literal "null". */
+internal const val REFERRER_POLICY = "same-origin"
 
 internal sealed interface ByteRangeResult {
     data object None : ByteRangeResult
@@ -243,7 +246,7 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("Transfer-Encoding: chunked\r\n")
         head.append("Connection: close\r\n")
         head.append("Server: ").append(SERVER_PRODUCT).append("\r\n")
-        head.append("Referrer-Policy: no-referrer\r\n")
+        head.append("Referrer-Policy: ").append(REFERRER_POLICY).append("\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
         if (extra.none { it.first.equals("Cache-Control", ignoreCase = true) }) {
             head.append("Cache-Control: no-store\r\n")
@@ -265,7 +268,7 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("Content-Length: ").append(length).append("\r\n")
         head.append("Connection: close\r\n")
         head.append("Server: ").append(SERVER_PRODUCT).append("\r\n")
-        head.append("Referrer-Policy: no-referrer\r\n")
+        head.append("Referrer-Policy: ").append(REFERRER_POLICY).append("\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
         if (extra.none { it.first.equals("Cache-Control", ignoreCase = true) }) {
             head.append("Cache-Control: no-store\r\n")
@@ -585,6 +588,7 @@ private fun copySeekable(
             val now = System.nanoTime()
             if (remaining == 0L || now - lastEmitNs >= 80_000_000L) {
                 lastEmitNs = now
+                output.flush()
                 onBytesSent(sent, length)
             }
         }
@@ -621,6 +625,7 @@ private fun copyLimited(
             val now = System.nanoTime()
             if (remaining == 0L || now - lastEmitNs >= 80_000_000L) {
                 lastEmitNs = now
+                output.flush()
                 onBytesSent(sent, length)
             }
         }
@@ -656,6 +661,7 @@ private fun copyFully(
             val now = System.nanoTime()
             if (now - lastEmitNs >= 80_000_000L) {
                 lastEmitNs = now
+                output.flush()
                 onBytesSent(alreadySent + sent, expectedTotal)
             }
         }

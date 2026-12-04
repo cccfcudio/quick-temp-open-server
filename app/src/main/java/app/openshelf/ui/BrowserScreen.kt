@@ -177,7 +177,7 @@ fun BrowserScreen(
 @Composable
 fun TransferProgressBanners(zip: ZipPhase, download: DownloadPhase) {
     if (zip is ZipPhase.Running) {
-        val label = if (zip.total <= 0) {
+        val label = if (zip.totalBytes <= 0L && zip.percent <= 0) {
             stringResource(R.string.zip_preparing)
         } else {
             stringResource(R.string.zip_running_pct, zip.percent, zip.done, zip.total)
@@ -186,12 +186,12 @@ fun TransferProgressBanners(zip: ZipPhase, download: DownloadPhase) {
         JobProgressBanner(
             label = label,
             percent = zip.percent,
-            indeterminate = zip.total <= 0,
+            indeterminate = zip.totalBytes <= 0L && zip.percent <= 0,
             detail = detail,
         )
     }
     if (download is DownloadPhase.Running) {
-        val label = if (download.total <= 0) {
+        val label = if (download.totalBytes <= 0L && download.percent <= 0) {
             stringResource(R.string.download_preparing)
         } else {
             stringResource(R.string.download_running_pct, download.percent, download.done, download.total)
@@ -200,7 +200,7 @@ fun TransferProgressBanners(zip: ZipPhase, download: DownloadPhase) {
         JobProgressBanner(
             label = label,
             percent = download.percent,
-            indeterminate = download.total <= 0,
+            indeterminate = download.totalBytes <= 0L && download.percent <= 0,
             detail = detail,
         )
     }

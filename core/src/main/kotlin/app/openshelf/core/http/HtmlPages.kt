@@ -625,7 +625,17 @@ internal fun errorPage(message: String): String {
           <div class="card">
             <h1>未能完成</h1>
             <p>${esc(message)}</p>
-            <p><a class="btn" href="/">返回</a></p>
+            <p><button type="button" class="btn" id="error-back">返回</button></p>
+            <script>
+            (function () {
+              var back = document.getElementById("error-back");
+              if (!back) return;
+              back.addEventListener("click", function () {
+                if (history.length > 1) history.back();
+                else location.href = "/";
+              });
+            })();
+            </script>
           </div>
         </div>
         """.trimIndent(),
@@ -1026,7 +1036,7 @@ private fun page(title: String, body: String): String {
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
-          <meta name="referrer" content="no-referrer">
+          <meta name="referrer" content="$REFERRER_POLICY">
           <meta name="color-scheme" content="light dark">
           <title>${esc(title)}</title>
           <style>$CSS</style>
@@ -1123,10 +1133,12 @@ private fun page(title: String, body: String): String {
                   stopPolling();
                   hideTimer = setTimeout(function () { if (bar) bar.hidden = true; }, 4000);
                 } else if (data.state === "error") {
-                  setBar("未能完成：" + (data.message || "發生錯誤"), data.percent || 0, "");
+                  setBar("未能完成：" + (data.message || "發生錯誤"), 0, "");
                   stopPolling();
                 } else {
-                  setBar(baseLabel, data.percent || 0, parts.join(" · "));
+                  // No declared size means we do not invent a percentage from file counts.
+                  var pct = data.total_bytes > 0 ? Math.min(99, data.percent || 0) : 0;
+                  setBar(baseLabel, pct, parts.join(" · "));
                 }
               }).catch(function () {});
             }, 250);
