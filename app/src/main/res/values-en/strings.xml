@@ -41,6 +41,7 @@
     <string name="tunnel_idle">Tunnel is off</string>
     <string name="tunnel_starting">Starting tunnel…</string>
     <string name="tunnel_up">Public URL is ready</string>
+    <string name="tunnel_confirming">URL received, checking that it is reachable…</string>
     <string name="start_tunnel">Start Try Cloudflare</string>
     <string name="stop_tunnel">Stop tunnel</string>
     <string name="public_url">Public URL</string>

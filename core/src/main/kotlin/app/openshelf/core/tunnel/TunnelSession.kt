@@ -7,6 +7,21 @@ object TunnelTiming {
      * kills cloudflared before it prints the public URL.
      */
     const val STARTUP_TIMEOUT_MS = 120_000L
+
+    /** Probe as soon as a hostname is parsed. Do not wait for the steady interval. */
+    const val CONFIRM_INITIAL_DELAY_MS = 0L
+
+    /**
+     * While cloudflared is still alive, retry 530 / 502 / 503 and DNS failures
+     * every few seconds until the public path actually answers.
+     */
+    const val CONFIRM_RETRY_MS = 3_000L
+
+    /** Steady checks after the public path has been confirmed. */
+    const val HEALTH_INTERVAL_MS = 60_000L
+
+    /** Retry spacing after a confirmed tunnel becomes unreachable. */
+    const val HEALTH_RETRY_MS = 15_000L
 }
 
 object TunnelFailurePolicy {
@@ -17,9 +32,9 @@ object TunnelFailurePolicy {
     }
 
     /**
-     * A failure before any public URL must not stop the local server.
-     * After the tunnel has come up, allow a few reconnects, then the bound
-     * session may stop.
+     * A failure before the public URL has been confirmed reachable must not
+     * stop the local server. After a public /healthz probe has succeeded,
+     * allow a few reconnects, then the bound session may stop.
      */
     fun decide(
         reachedUp: Boolean,
@@ -40,6 +55,7 @@ object TunnelFailurePolicy {
 enum class TunnelRunPhase {
     IDLE,
     STARTING,
+    CONFIRMING,
     UP,
     UNREACHABLE,
     FAILED,
@@ -54,9 +70,10 @@ sealed interface FailureEffect {
 
 /**
  * Tunnel lifecycle shared by the phone app and JVM tests.
- * The public URL is recorded as soon as it is parsed. Health probes are not
- * required before [publicUrl] is set. A startup failure leaves [serverRunning]
- * true and keeps [log].
+ * A parsed public URL is stored immediately, but the phase stays
+ * [TunnelRunPhase.CONFIRMING] until a public /healthz probe returns HTTP 200
+ * with JSON {"ok":true}. Only that success sets [reachedUp]. A failure before
+ * confirmation leaves [serverRunning] true and keeps [log].
  */
 class TunnelSession(
     private val maxAutoRestarts: Int = 2,
@@ -87,7 +104,11 @@ class TunnelSession(
 
     @Synchronized
     fun canStartFresh(): Boolean = when (phase) {
-        TunnelRunPhase.STARTING, TunnelRunPhase.UP, TunnelRunPhase.UNREACHABLE -> false
+        TunnelRunPhase.STARTING,
+        TunnelRunPhase.CONFIRMING,
+        TunnelRunPhase.UP,
+        TunnelRunPhase.UNREACHABLE,
+        -> false
         TunnelRunPhase.IDLE, TunnelRunPhase.FAILED -> true
     }
 
@@ -108,7 +129,11 @@ class TunnelSession(
         }
         if (!autoRestart) {
             when (phase) {
-                TunnelRunPhase.STARTING, TunnelRunPhase.UP, TunnelRunPhase.UNREACHABLE -> return null
+                TunnelRunPhase.STARTING,
+                TunnelRunPhase.CONFIRMING,
+                TunnelRunPhase.UP,
+                TunnelRunPhase.UNREACHABLE,
+                -> return null
                 TunnelRunPhase.IDLE, TunnelRunPhase.FAILED -> Unit
             }
             autoRestartAttempts = 0
@@ -138,22 +163,53 @@ class TunnelSession(
     }
 
     /**
-     * Show the public URL immediately. Returns false when this generation is
-     * stale or the same URL is already showing, so callers do not stack probes.
+     * Show [url] immediately, but do not mark the tunnel up.
+     * Returns false when this generation is stale or [url] is already the one
+     * on screen, so callers do not stack probes or clear a confirmed tunnel
+     * just because cloudflared prints the same hostname again.
+     * A different hostname replaces the displayed URL and clears the ready state.
      */
     @Synchronized
     fun acceptUrl(generation: Int, url: String): Boolean {
         if (!isCurrent(generation)) {
             return false
         }
-        val alreadyShowing = phase == TunnelRunPhase.UP && publicUrl == url
-        reachedUp = true
-        autoRestartAttempts = 0
-        publicUrl = url
-        phase = TunnelRunPhase.UP
-        if (alreadyShowing) {
+        if (publicUrl == url &&
+            (phase == TunnelRunPhase.CONFIRMING ||
+                phase == TunnelRunPhase.UP ||
+                phase == TunnelRunPhase.UNREACHABLE)
+        ) {
             return false
         }
+        publicUrl = url
+        reachedUp = false
+        phase = TunnelRunPhase.CONFIRMING
+        return true
+    }
+
+    /**
+     * Apply one public GET /healthz result for [url].
+     * HTTP 200 with JSON {"ok":true} is the only result that promotes
+     * [TunnelRunPhase.CONFIRMING] to [TunnelRunPhase.UP] and sets [reachedUp].
+     * 530, 502, 503, DNS failures (status 0), and a probe for a different
+     * hostname leave the tunnel unconfirmed.
+     *
+     * @return true when this probe is the one that newly confirmed the tunnel.
+     */
+    @Synchronized
+    fun notePublicProbe(generation: Int, url: String, statusCode: Int, body: String): Boolean {
+        if (!isCurrent(generation)) {
+            return false
+        }
+        if (phase != TunnelRunPhase.CONFIRMING || publicUrl != url) {
+            return false
+        }
+        if (!TunnelHealth.isHealthyHealthz(statusCode, body)) {
+            return false
+        }
+        reachedUp = true
+        autoRestartAttempts = 0
+        phase = TunnelRunPhase.UP
         return true
     }
 

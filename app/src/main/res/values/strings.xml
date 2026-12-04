@@ -41,6 +41,7 @@
     <string name="tunnel_idle">隧道未開</string>
     <string name="tunnel_starting">隧道啟動緊…</string>
     <string name="tunnel_up">公開網址已經準備好</string>
+    <string name="tunnel_confirming">網址已取得，正在確認可連線…</string>
     <string name="start_tunnel">啟動 Try Cloudflare</string>
     <string name="stop_tunnel">停止隧道</string>
     <string name="public_url">公開網址</string>

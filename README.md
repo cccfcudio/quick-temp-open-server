@@ -8,7 +8,7 @@ Repository: [`cccfcudio/quick-temp-open-server`](https://github.com/cccfcudio/qu
 
 **Quick Temp Open Server** is a small **file hub for Android and desktop (JVM)**. You **mount folders you choose**; the app starts a **local HTTP server and WebDAV** endpoint on your network. Other devices on the same LAN can **browse, download, and upload** through a web UI or any WebDAV client.
 
-Optionally, **Try Cloudflare** runs **cloudflared Quick Tunnel** and gives you a **temporary public HTTPS URL** on `trycloudflare.com`—useful for quick tests; the hostname changes every time you start it.
+Optionally, **Try Cloudflare** runs **cloudflared Quick Tunnel** and gives you a **temporary public HTTPS URL** on `trycloudflare.com`—useful for quick tests; the hostname changes every time you start it. The hostname is shown as soon as cloudflared prints it, and is marked ready only after a public `/healthz` request returns HTTP 200 with `{"ok":true}`.
 
 Android `applicationId` remains `app.openshelf`. **v1 only mounts local folders.** S3, remote WebDAV, Aliyun Drive, and OneDrive appear in the UI as placeholders (not implemented yet).
 
@@ -85,7 +85,7 @@ ZIP 同下載路由（要登入，同其他路徑一樣，本機迴環都唔豁�
 - `GET /thumb/{mountId}/{路徑}?edge=96`：要登入。有密碼時，清單把會話權杖放喺 `t=`，等 `<img>` 唔使再送一次 Basic（透過 `user:pass@` 或者 Cloudflare 打開頁面時，瀏覽器通常唔會把 Authorization 帶去圖片）。回一張最長邊受限制的 JPEG（48–512，預設 160）。手機用取樣解碼同記憶體快取，唔會把原圖放進每一格。抽唔到畫面時格子會留低原本嘅圖示。
 4. 可選：`CloudflaredRunner` 執行 `libcloudflared.so`，對住 `http://127.0.0.1:<port>`。畫面上可以複製公開網址；二維碼唔包含密碼。
 
-認證：HTTP Basic（用戶名可喺 App 設定，預設 `quick`；要同密碼一齊啱）、`Authorization: Bearer`、`X-QuickTemp-Token`，或者登入頁發出嘅 cookie。密碼用 SHA-256 再做常數時間比較。Try Cloudflare 隧道會每分鐘檢查公開網址是否仍然可達。
+認證：HTTP Basic（用戶名可喺 App 設定，預設 `quick`；要同密碼一齊啱）、`Authorization: Bearer`、`X-QuickTemp-Token`，或者登入頁發出嘅 cookie。密碼用 SHA-256 再做常數時間比較。Try Cloudflare 解析到網址後會立刻檢查公開 `/healthz`，要 HTTP 200 而且 JSON 係 `{"ok":true}` 先顯示「公開網址已經準備好」。530、502、503 同 DNS 失敗會隔幾秒重試；cloudflared 仲行緊就唔會當成已就緒。確認成功之後先每分鐘再檢查。
 
 `http://127.0.0.1` 唔會豁免密碼。公開隧道嘅連線都係由本機轉入。
 

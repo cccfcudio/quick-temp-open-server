@@ -136,7 +136,10 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setPassword(value: String) {
         val tunnel = ShareHub.state.value.tunnelPhase
-        val tunnelUp = tunnel is TunnelPhase.Up || tunnel is TunnelPhase.Starting || tunnel is TunnelPhase.Unreachable
+        val tunnelUp = tunnel is TunnelPhase.Up ||
+            tunnel is TunnelPhase.Starting ||
+            tunnel is TunnelPhase.Confirming ||
+            tunnel is TunnelPhase.Unreachable
         if (value.isEmpty() && tunnelUp) {
             return
         }
