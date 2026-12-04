@@ -99,8 +99,25 @@ private fun get(reply: HttpReply, request: HttpRequest, store: FileStore, port: 
         if (stat.directory) {
             throw StoreException(400, "唔係檔案")
         }
-        store.openRead(apiPath.mount, apiPath.relative).use { input ->
-            reply.sendStream(200, input, stat.size, mimeFor(stat.name), headOnly = headOnly || request.method == "HEAD")
+        val seekable = store.openSeekable(apiPath.mount, apiPath.relative)
+        if (seekable != null) {
+            seekable.use { content ->
+                reply.sendSeekable(
+                    content = content,
+                    contentType = mimeFor(stat.name),
+                    headOnly = headOnly || request.method == "HEAD",
+                    rangeHeader = request.headers["range"],
+                )
+            }
+        } else {
+            store.openRead(apiPath.mount, apiPath.relative).use { input ->
+                reply.deliverStream(
+                    input = input,
+                    contentType = mimeFor(stat.name),
+                    headOnly = headOnly || request.method == "HEAD",
+                    declaredLength = stat.size,
+                )
+            }
         }
         return
     }

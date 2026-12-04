@@ -21,6 +21,9 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Run core unit tests
+        run: ./gradlew :core:test --stacktrace
+
       - name: Assemble debug APK (builds cloudflared if needed)
         run: ./gradlew :app:assembleDebug --stacktrace
 

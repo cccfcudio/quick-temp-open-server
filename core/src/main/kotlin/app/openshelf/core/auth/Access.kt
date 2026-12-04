@@ -5,18 +5,176 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 
-internal class SessionStore {
-    private val tokens = HashSet<String>()
+internal enum class AuthOutcome {
+    OPEN,
+    HEADER,
+    COOKIE,
+    DENIED,
+}
+
+internal class SessionStore(
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private val sessions = LinkedHashMap<String, Long>()
+    private val previews = LinkedHashMap<String, Long>()
+    private var credentialFingerprint: String? = null
 
     @Synchronized
-    fun issue(): String {
+    fun issue(fingerprint: String): String {
+        syncLocked(fingerprint)
+        val now = clock()
+        pruneLocked(sessions, now)
         val token = Token.randomHex(16)
-        tokens.add(token)
+        sessions[token] = now + ttlMs
+        enforceCapLocked(sessions)
         return token
     }
 
     @Synchronized
-    fun valid(token: String): Boolean = tokens.contains(token)
+    fun valid(token: String, fingerprint: String): Boolean {
+        syncLocked(fingerprint)
+        return validInLocked(sessions, token)
+    }
+
+    @Synchronized
+    fun issuePreview(fingerprint: String): String {
+        syncLocked(fingerprint)
+        val now = clock()
+        pruneLocked(previews, now)
+        val token = Token.randomHex(16)
+        previews[token] = now + ttlMs
+        enforceCapLocked(previews)
+        return token
+    }
+
+    @Synchronized
+    fun validPreview(token: String, fingerprint: String): Boolean {
+        syncLocked(fingerprint)
+        return validInLocked(previews, token)
+    }
+
+    @Synchronized
+    fun clear() {
+        sessions.clear()
+        previews.clear()
+    }
+
+    private fun syncLocked(fingerprint: String) {
+        val current = credentialFingerprint
+        if (current != null && current != fingerprint) {
+            sessions.clear()
+            previews.clear()
+        }
+        credentialFingerprint = fingerprint
+    }
+
+    private fun validInLocked(map: LinkedHashMap<String, Long>, token: String): Boolean {
+        val expiresAt = map[token] ?: return false
+        if (clock() > expiresAt) {
+            map.remove(token)
+            return false
+        }
+        return true
+    }
+
+    private fun pruneLocked(map: LinkedHashMap<String, Long>, now: Long) {
+        val iterator = map.entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().value < now) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun enforceCapLocked(map: LinkedHashMap<String, Long>) {
+        val iterator = map.entries.iterator()
+        while (map.size > maxEntries && iterator.hasNext()) {
+            iterator.next()
+            iterator.remove()
+        }
+    }
+
+    companion object {
+        const val DEFAULT_TTL_MS: Long = 12L * 60L * 60L * 1000L
+        const val DEFAULT_MAX_ENTRIES: Int = 512
+    }
+}
+
+internal class AuthRateLimiter(
+    private val maxFailures: Int = 10,
+    private val windowMs: Long = 60_000L,
+    private val lockoutMs: Long = 60_000L,
+    private val maxKeys: Int = 1024,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private data class Bucket(
+        var windowStartMs: Long,
+        var failures: Int,
+        var lockedUntilMs: Long,
+    )
+
+    private val buckets = LinkedHashMap<String, Bucket>()
+
+    @Synchronized
+    fun retryAfterSeconds(key: String): Long {
+        if (maxFailures <= 0) {
+            return 0L
+        }
+        val now = clock()
+        val bucket = buckets[key] ?: return 0L
+        if (bucket.lockedUntilMs > now) {
+            return ((bucket.lockedUntilMs - now + 999L) / 1000L).coerceAtLeast(1L)
+        }
+        if (now - bucket.windowStartMs > windowMs) {
+            buckets.remove(key)
+        }
+        return 0L
+    }
+
+    @Synchronized
+    fun recordFailure(key: String) {
+        if (maxFailures <= 0) {
+            return
+        }
+        val now = clock()
+        val bucket = buckets[key]
+        if (bucket == null || now - bucket.windowStartMs > windowMs) {
+            pruneLocked(now)
+            val created = Bucket(
+                windowStartMs = now,
+                failures = 1,
+                lockedUntilMs = if (1 >= maxFailures) now + lockoutMs else 0L,
+            )
+            buckets[key] = created
+            return
+        }
+        bucket.failures += 1
+        if (bucket.failures >= maxFailures) {
+            bucket.lockedUntilMs = now + lockoutMs
+        }
+    }
+
+    @Synchronized
+    fun recordSuccess(key: String) {
+        buckets.remove(key)
+    }
+
+    private fun pruneLocked(now: Long) {
+        val iterator = buckets.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next().value
+            if (entry.lockedUntilMs <= now && now - entry.windowStartMs > windowMs) {
+                iterator.remove()
+            }
+        }
+        val capIterator = buckets.entries.iterator()
+        while (buckets.size >= maxKeys && capIterator.hasNext()) {
+            capIterator.next()
+            capIterator.remove()
+        }
+    }
 }
 
 internal class AccessGuard(
@@ -24,17 +182,20 @@ internal class AccessGuard(
     private val username: () -> String,
     private val sessions: SessionStore,
 ) {
-    fun allow(headers: Map<String, String>): Boolean {
+    fun allow(headers: Map<String, String>): Boolean = authenticate(headers) != AuthOutcome.DENIED
+
+    fun authenticate(headers: Map<String, String>): AuthOutcome {
         val expected = password()
         if (expected.isEmpty()) {
-            return true
+            return AuthOutcome.OPEN
         }
         val expectedUser = username().ifBlank { ShareDefaults.USERNAME }
+        val fingerprint = credentialFingerprint(expectedUser, expected)
         val authorization = headers["authorization"]
         if (authorization != null) {
             if (authorization.startsWith("Bearer ", ignoreCase = true)) {
                 if (Token.constantEquals(expected, authorization.substring(7).trim())) {
-                    return true
+                    return AuthOutcome.HEADER
                 }
             } else if (authorization.startsWith("Basic ", ignoreCase = true)) {
                 val given = decodeBasicCredentials(authorization.substring(6).trim())
@@ -43,31 +204,55 @@ internal class AccessGuard(
                     Token.constantEquals(expectedUser, given.first) &&
                     Token.constantEquals(expected, given.second)
                 ) {
-                    return true
+                    return AuthOutcome.HEADER
                 }
             }
         }
         val headerToken = headers["x-quicktemp-token"]
         if (headerToken != null && Token.constantEquals(expected, headerToken.trim())) {
-            return true
+            return AuthOutcome.HEADER
         }
         val cookie = headers["cookie"]
         if (cookie != null) {
             val session = cookieValue(cookie, ShareDefaults.SESSION_COOKIE)
-            if (session != null && validSession(session)) {
-                return true
+            if (session != null && validSession(session, fingerprint)) {
+                return AuthOutcome.COOKIE
             }
         }
-        return false
+        return AuthOutcome.DENIED
     }
 
-    fun issueSession(): String = sessions.issue()
+    fun issueSession(): String = sessions.issue(currentFingerprint())
 
-    fun validSession(token: String): Boolean {
+    fun validSession(token: String): Boolean = validSession(token, currentFingerprint())
+
+    fun issuePreview(): String = sessions.issuePreview(currentFingerprint())
+
+    fun validPreview(token: String): Boolean {
         if (token.isEmpty() || token.length > 128) {
             return false
         }
-        return sessions.valid(token)
+        return sessions.validPreview(token, currentFingerprint())
+    }
+
+    fun clearSessions() {
+        sessions.clear()
+    }
+
+    private fun validSession(token: String, fingerprint: String): Boolean {
+        if (token.isEmpty() || token.length > 128) {
+            return false
+        }
+        return sessions.valid(token, fingerprint)
+    }
+
+    private fun currentFingerprint(): String {
+        val expectedUser = username().ifBlank { ShareDefaults.USERNAME }
+        return credentialFingerprint(expectedUser, password())
+    }
+
+    private fun credentialFingerprint(user: String, secret: String): String {
+        return Token.sha256Hex("$user\u0000$secret")
     }
 }
 
@@ -111,6 +296,11 @@ internal object Token {
                 append(ALPHABET[random.nextInt(ALPHABET.length)])
             }
         }
+    }
+
+    fun sha256Hex(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     fun constantEquals(expected: String, given: String): Boolean {
