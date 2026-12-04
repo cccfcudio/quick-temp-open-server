@@ -443,9 +443,22 @@ private fun TunnelCard(
                     contentScale = ContentScale.Fit,
                 )
             }
-            val log = share.tunnelLog.lineSequence().lastOrNull { it.isNotBlank() }
-            if (!log.isNullOrBlank()) {
-                Text(log, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            val logLines = share.tunnelLog.lineSequence().filter { it.isNotBlank() }.toList()
+            if (logLines.isNotEmpty()) {
+                val failed = share.tunnelPhase is TunnelPhase.Failed
+                val recent = if (failed) logLines.takeLast(8) else logLines.takeLast(1)
+                if (failed) {
+                    Text(
+                        stringResource(R.string.tunnel_recent_log),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Text(
+                    recent.joinToString("\n"),
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
     }

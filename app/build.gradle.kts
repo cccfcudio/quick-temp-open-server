@@ -12,8 +12,9 @@ android {
         applicationId = "app.openshelf"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.1.14"
+        // Keep versionName in sync with PRODUCT_VERSION / Server header in core HttpIo.kt.
+        versionCode = 16
+        versionName = "0.1.15"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -52,7 +53,7 @@ android {
 }
 
 base {
-    archivesName.set("quick-temp-open-server-0.1.14")
+    archivesName.set("quick-temp-open-server-0.1.15")
 }
 
 dependencies {

@@ -246,6 +246,16 @@ class ShareHttpServerTest {
     }
 
     @Test
+    fun serverHeaderMatchesProductVersion() {
+        withServer { server, _ ->
+            val response = exchange(server.port, request("GET", "/healthz"))
+            assertEquals(200, response.status)
+            assertEquals("QuickTempOpenServer/0.1.15", response.headers["server"])
+            assertEquals("""{"ok":true}""", response.body.toString(Charsets.UTF_8))
+        }
+    }
+
+    @Test
     fun tunnelParserAndCommand() {
         val line = "INF |  https://lime-eagle-12.trycloudflare.com  |"
         assertEquals("https://lime-eagle-12.trycloudflare.com", TunnelLogParser.findUrl(line))
@@ -605,6 +615,7 @@ class ShareHttpServerTest {
     fun tunnelHealthPolicyAndTracker() {
         assertTrue(TunnelHealth.isHealthyHealthz(200, """{"ok":true}"""))
         assertFalse(TunnelHealth.isHealthyHealthz(530, "Origin Error"))
+        assertFalse(TunnelHealth.isHealthyHealthz(503, "Service Unavailable"))
         assertFalse(TunnelHealth.isHealthyHealthz(502, "Bad Gateway"))
         assertFalse(TunnelHealth.isHealthyHealthz(200, "<html>error</html>"))
 

@@ -53,6 +53,8 @@
     <string name="tunnel_health_process_dead">cloudflared 程序已結束</string>
     <string name="tunnel_health_http_fail">公開網址冇回應</string>
     <string name="tunnel_startup_timeout">隧道啟動逾時</string>
+    <string name="tunnel_start_failed_server_kept">%1$s。本機伺服器仍然運作，可以再試 Try Cloudflare。</string>
+    <string name="tunnel_recent_log">最近的 cloudflared 記錄</string>
     <string name="tunnel_retrying">暫時連唔上，正在重試（%1$d/%2$d）…</string>
     <string name="tunnel_reconnecting">隧道斷線，正在自動重連（%1$d/%2$d）…</string>
     <string name="tunnel_exit">cloudflared 結束（%1$d）</string>
