@@ -399,6 +399,10 @@ private fun TunnelCard(
                     Text(stringResource(R.string.tunnel_starting))
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
+                TunnelPhase.Confirming -> {
+                    Text(stringResource(R.string.tunnel_confirming))
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
                 TunnelPhase.Up -> Text(stringResource(R.string.tunnel_up))
                 is TunnelPhase.Unreachable -> {
                     Text(
@@ -419,6 +423,7 @@ private fun TunnelCard(
                 is TunnelPhase.Failed -> Text(phase.message, color = MaterialTheme.colorScheme.error)
             }
             val busy = share.tunnelPhase is TunnelPhase.Starting ||
+                share.tunnelPhase is TunnelPhase.Confirming ||
                 share.tunnelPhase is TunnelPhase.Up ||
                 share.tunnelPhase is TunnelPhase.Unreachable
             Button(

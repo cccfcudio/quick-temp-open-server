@@ -13,6 +13,7 @@ import app.openshelf.core.tunnel.FailureEffect
 import app.openshelf.core.tunnel.HealthVerdict
 import app.openshelf.core.tunnel.TunnelHealth
 import app.openshelf.core.tunnel.TunnelHealthTracker
+import app.openshelf.core.tunnel.TunnelRunPhase
 import app.openshelf.core.tunnel.TunnelSession
 import app.openshelf.core.tunnel.TunnelTiming
 import java.io.IOException
@@ -31,6 +32,7 @@ enum class ServerPhase {
 sealed interface TunnelPhase {
     data object Idle : TunnelPhase
     data object Starting : TunnelPhase
+    data object Confirming : TunnelPhase
     data object Up : TunnelPhase
     data class Unreachable(val message: String) : TunnelPhase
     data object BinaryMissing : TunnelPhase
@@ -59,6 +61,7 @@ object ShareHub {
     private var listener: ((ShareUiState) -> Unit)? = null
     private val session = TunnelSession(maxAutoRestarts = MAX_AUTO_RESTARTS)
     private val healthTracker = TunnelHealthTracker(MAX_CONSECUTIVE_FAILURES)
+    private var probeSerial: Int = 0
     private val healthExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "openshelf-tunnel-health").apply { isDaemon = true }
     }
@@ -265,13 +268,13 @@ object ShareHub {
             healthTracker.reset()
             publish(
                 stateFlow.value.copy(
-                    tunnelPhase = TunnelPhase.Up,
+                    tunnelPhase = TunnelPhase.Confirming,
                     publicUrl = url,
                     error = null,
                     tunnelLog = session.log,
                 ),
             )
-            scheduleHealthCheckLocked(generation = generation, delayMs = HEALTH_INTERVAL_MS)
+            scheduleHealthCheckLocked(generation = generation, delayMs = TunnelTiming.CONFIRM_INITIAL_DELAY_MS)
         }
     }
 
@@ -299,82 +302,134 @@ object ShareHub {
     }
 
     private fun scheduleHealthCheckLocked(generation: Int, delayMs: Long) {
-        main.postDelayed({ runHealthCheck(generation) }, delayMs)
+        val serial = ++probeSerial
+        main.postDelayed({ runHealthCheck(generation, serial) }, delayMs)
     }
 
-    private fun runHealthCheck(generation: Int) {
+    private fun runHealthCheck(generation: Int, serial: Int) {
         val snapshot = synchronized(this) {
-            if (!session.isCurrent(generation) || !session.isEstablished()) {
+            if (serial != probeSerial || !session.isCurrent(generation)) {
                 return
             }
             val url = session.publicUrl ?: return
-            val alive = runner?.isAlive() == true
-            Triple(url, alive, generation)
+            val mode = when (session.phase) {
+                TunnelRunPhase.CONFIRMING -> ProbeMode.CONFIRM
+                TunnelRunPhase.UP, TunnelRunPhase.UNREACHABLE -> ProbeMode.MONITOR
+                TunnelRunPhase.IDLE, TunnelRunPhase.STARTING, TunnelRunPhase.FAILED -> return
+            }
+            ProbeRequest(url = url, processAlive = runner?.isAlive() == true, mode = mode)
         }
         healthExecutor.execute {
-            val (url, processAlive, gen) = snapshot
-            if (!processAlive) {
+            if (!snapshot.processAlive) {
                 val work = synchronized(this) {
+                    if (serial != probeSerial || !session.isCurrent(generation) || session.publicUrl != snapshot.url) {
+                        return@execute
+                    }
+                    val kind = if (snapshot.mode == ProbeMode.CONFIRM) {
+                        FailureKind.PROCESS_EXIT
+                    } else {
+                        FailureKind.ESTABLISHED
+                    }
                     captureFailure(
-                        gen,
-                        FailureKind.ESTABLISHED,
+                        generation,
+                        kind,
                         app.getString(R.string.tunnel_health_process_dead),
                     )
                 }
                 finishFailure(work)
                 return@execute
             }
-            val healthy = probeHealthz(url)
-            if (!healthy) {
-                val verdict = healthTracker.recordFailure()
-                if (verdict == HealthVerdict.FAILED) {
-                    val work = synchronized(this) {
-                        captureFailure(
-                            gen,
-                            FailureKind.ESTABLISHED,
-                            app.getString(R.string.tunnel_health_http_fail),
-                        )
-                    }
-                    finishFailure(work)
-                    return@execute
+            val probe = readHealthz(snapshot.url)
+            val work = synchronized(this) {
+                if (serial != probeSerial || !session.isCurrent(generation) || session.publicUrl != snapshot.url) {
+                    return@synchronized null
                 }
-                synchronized(this) {
-                    if (!session.markDegraded(gen)) {
-                        return@synchronized
+                when (snapshot.mode) {
+                    ProbeMode.CONFIRM -> {
+                        applyConfirmationLocked(generation, snapshot.url, probe)
+                        null
                     }
-                    publish(
-                        stateFlow.value.copy(
-                            tunnelPhase = TunnelPhase.Unreachable(
-                                app.getString(R.string.tunnel_retrying, healthTracker.failures(), MAX_CONSECUTIVE_FAILURES),
-                            ),
-                            tunnelLog = session.log,
-                        ),
-                    )
-                    scheduleHealthCheckLocked(generation = gen, delayMs = HEALTH_RETRY_MS)
+                    ProbeMode.MONITOR -> applyMonitorLocked(generation, probe)
                 }
-                return@execute
             }
-            healthTracker.recordSuccess()
-            synchronized(this) {
-                val wasUnreachable = stateFlow.value.tunnelPhase is TunnelPhase.Unreachable
-                if (!session.markRecovered(gen)) {
-                    return@synchronized
-                }
-                if (wasUnreachable) {
-                    publish(
-                        stateFlow.value.copy(
-                            tunnelPhase = TunnelPhase.Up,
-                            error = null,
-                            tunnelLog = session.log,
-                        ),
-                    )
-                }
-                scheduleHealthCheckLocked(generation = gen, delayMs = HEALTH_INTERVAL_MS)
+            if (work != null) {
+                finishFailure(work)
             }
         }
     }
 
-    private fun probeHealthz(publicUrl: String): Boolean {
+    /**
+     * A parsed URL stays [TunnelPhase.Confirming] until public /healthz is
+     * actually HTTP 200 with {"ok":true}. Edge errors and DNS failures retry
+     * while cloudflared is alive and do not count as an established outage.
+     */
+    private fun applyConfirmationLocked(generation: Int, url: String, probe: HealthProbe) {
+        if (session.notePublicProbe(generation, url, probe.statusCode, probe.body)) {
+            healthTracker.reset()
+            publish(
+                stateFlow.value.copy(
+                    tunnelPhase = TunnelPhase.Up,
+                    publicUrl = url,
+                    error = null,
+                    tunnelLog = session.log,
+                ),
+            )
+            scheduleHealthCheckLocked(generation, TunnelTiming.HEALTH_INTERVAL_MS)
+            return
+        }
+        if (session.isCurrent(generation) &&
+            session.phase == TunnelRunPhase.CONFIRMING &&
+            session.publicUrl == url
+        ) {
+            scheduleHealthCheckLocked(generation, TunnelTiming.CONFIRM_RETRY_MS)
+        }
+    }
+
+    /** 0.1.13 policy: only a confirmed tunnel may degrade, retry, and then reconnect. */
+    private fun applyMonitorLocked(generation: Int, probe: HealthProbe): FailureWork? {
+        val healthy = TunnelHealth.isHealthyHealthz(probe.statusCode, probe.body)
+        if (!healthy) {
+            val verdict = healthTracker.recordFailure()
+            if (verdict == HealthVerdict.FAILED) {
+                return captureFailure(
+                    generation,
+                    FailureKind.ESTABLISHED,
+                    app.getString(R.string.tunnel_health_http_fail),
+                )
+            }
+            if (!session.markDegraded(generation)) {
+                return null
+            }
+            publish(
+                stateFlow.value.copy(
+                    tunnelPhase = TunnelPhase.Unreachable(
+                        app.getString(R.string.tunnel_retrying, healthTracker.failures(), MAX_CONSECUTIVE_FAILURES),
+                    ),
+                    tunnelLog = session.log,
+                ),
+            )
+            scheduleHealthCheckLocked(generation, TunnelTiming.HEALTH_RETRY_MS)
+            return null
+        }
+        healthTracker.recordSuccess()
+        val wasUnreachable = stateFlow.value.tunnelPhase is TunnelPhase.Unreachable
+        if (!session.markRecovered(generation)) {
+            return null
+        }
+        if (wasUnreachable) {
+            publish(
+                stateFlow.value.copy(
+                    tunnelPhase = TunnelPhase.Up,
+                    error = null,
+                    tunnelLog = session.log,
+                ),
+            )
+        }
+        scheduleHealthCheckLocked(generation, TunnelTiming.HEALTH_INTERVAL_MS)
+        return null
+    }
+
+    private fun readHealthz(publicUrl: String): HealthProbe {
         val target = publicUrl.trimEnd('/') + "/healthz"
         var connection: HttpURLConnection? = null
         return try {
@@ -392,10 +447,13 @@ object ShareHub {
                 val read = input.read(buf)
                 if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
             } ?: ""
-            TunnelHealth.isHealthyHealthz(code, body)
+            if (!TunnelHealth.isHealthyHealthz(code, body)) {
+                android.util.Log.i(TAG, "tunnel probe $target -> $code")
+            }
+            HealthProbe(code, body)
         } catch (error: Exception) {
             android.util.Log.i(TAG, "tunnel probe fail $target: ${error.message}")
-            false
+            HealthProbe(statusCode = 0, body = "")
         } finally {
             connection?.disconnect()
         }
@@ -411,9 +469,9 @@ object ShareHub {
 
     /**
      * Apply a tunnel failure. Caller must hold the ShareHub lock.
-     * A start that never produced a public URL keeps the local HTTP server.
-     * After the tunnel has been up, limited auto-reconnect still applies, and
-     * exhausted retries may stop the bound session.
+     * A start that never confirmed a working public URL keeps the local HTTP server.
+     * After the tunnel has been confirmed up, limited auto-reconnect still applies,
+     * and exhausted retries may stop the bound session.
      */
     private fun captureFailure(generation: Int, kind: FailureKind, reason: String): FailureWork {
         val effect = when (kind) {
@@ -540,6 +598,22 @@ object ShareHub {
         ESTABLISHED,
     }
 
+    private enum class ProbeMode {
+        CONFIRM,
+        MONITOR,
+    }
+
+    private data class ProbeRequest(
+        val url: String,
+        val processAlive: Boolean,
+        val mode: ProbeMode,
+    )
+
+    private data class HealthProbe(
+        val statusCode: Int,
+        val body: String,
+    )
+
     private data class FailureWork(
         val effect: FailureEffect,
         val runner: CloudflaredRunner?,
@@ -547,8 +621,6 @@ object ShareHub {
     )
 
     private const val TAG = "QuickTemp"
-    private const val HEALTH_INTERVAL_MS = 60_000L
-    private const val HEALTH_RETRY_MS = 15_000L
     private const val HEALTH_TIMEOUT_MS = 12_000
     private const val MAX_CONSECUTIVE_FAILURES = 3
     private const val MAX_AUTO_RESTARTS = 2

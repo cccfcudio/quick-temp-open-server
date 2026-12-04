@@ -55,33 +55,149 @@ class TunnelSessionTest {
     }
 
     @Test
-    fun publicUrlIsShownBeforeAnyHealthProbeAndLateTimeoutIsIgnored() {
+    fun publicUrlIsShownBeforeConfirmationAndLateTimeoutIsIgnored() {
         val session = runningSession()
         val gen = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
         val url = "https://lime-eagle-12.trycloudflare.com"
         assertTrue(session.acceptUrl(gen, url))
-        assertEquals(TunnelRunPhase.UP, session.phase)
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
         assertEquals(url, session.publicUrl)
+        assertFalse(session.reachedUp)
         assertTrue(session.serverRunning)
         assertFalse(session.acceptUrl(gen, url))
 
         val late = session.onStartupTimeout(gen)
         assertTrue(late is FailureEffect.Ignored)
-        assertEquals(TunnelRunPhase.UP, session.phase)
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
         assertEquals(url, session.publicUrl)
+        assertFalse(session.reachedUp)
         assertTrue(session.serverRunning)
     }
 
     @Test
-    fun establishedTunnelRejectsEdgeErrorsThenReconnectsAndMayStop() {
+    fun parsedUrlWithEdge530IsNotUpUntilHealthzReturnsOk() {
         assertTrue(TunnelHealth.isHealthyHealthz(200, """{"ok":true}"""))
+        assertFalse(TunnelHealth.isHealthyHealthz(200, """{"ok":false}"""))
+        assertFalse(TunnelHealth.isHealthyHealthz(200, "ok"))
         assertFalse(TunnelHealth.isHealthyHealthz(502, "Bad Gateway"))
         assertFalse(TunnelHealth.isHealthyHealthz(503, "Service Unavailable"))
         assertFalse(TunnelHealth.isHealthyHealthz(530, "Origin Error"))
+        assertFalse(TunnelHealth.isHealthyHealthz(0, ""))
 
+        val session = runningSession()
+        val gen = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
+        assertTrue(session.acceptUrl(gen, URL))
+        assertEquals(URL, session.publicUrl)
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
+        assertFalse(session.reachedUp)
+
+        assertFalse(session.notePublicProbe(gen, URL, 530, "<html>Cloudflare Tunnel error</html>"))
+        assertFalse(session.notePublicProbe(gen, URL, 502, "Bad Gateway"))
+        assertFalse(session.notePublicProbe(gen, URL, 503, "Service Unavailable"))
+        assertFalse(session.notePublicProbe(gen, URL, 0, ""))
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
+        assertFalse(session.reachedUp)
+        assertEquals(URL, session.publicUrl)
+        assertTrue(session.serverRunning)
+
+        assertTrue(session.notePublicProbe(gen, URL, 200, """{"ok":true}"""))
+        assertEquals(TunnelRunPhase.UP, session.phase)
+        assertTrue(session.reachedUp)
+        assertEquals(URL, session.publicUrl)
+        assertFalse(session.acceptUrl(gen, URL))
+        assertEquals(TunnelRunPhase.UP, session.phase)
+        assertTrue(session.reachedUp)
+    }
+
+    @Test
+    fun newHostnameReplacesTheOldOneAndNeedsAFreshConfirmation() {
+        val session = runningSession()
+        val gen = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
+        val first = "https://newman-programs-demonstrates-warner.trycloudflare.com"
+        val second = "https://news-academic-easter-circus.trycloudflare.com"
+        assertTrue(session.acceptUrl(gen, first))
+        assertTrue(session.notePublicProbe(gen, first, 200, """{"ok":true}"""))
+        assertEquals(TunnelRunPhase.UP, session.phase)
+        assertTrue(session.reachedUp)
+
+        assertTrue(session.acceptUrl(gen, second))
+        assertEquals(second, session.publicUrl)
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
+        assertFalse(session.reachedUp)
+        assertFalse(session.notePublicProbe(gen, first, 200, """{"ok":true}"""))
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
+        assertFalse(session.reachedUp)
+        assertFalse(session.notePublicProbe(gen, second, 530, "Origin Error"))
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
+
+        assertTrue(session.notePublicProbe(gen, second, 200, """{"ok":true}"""))
+        assertEquals(TunnelRunPhase.UP, session.phase)
+        assertTrue(session.reachedUp)
+        assertEquals(second, session.publicUrl)
+    }
+
+    @Test
+    fun failedConfirmationKeepsTheLocalServer() {
+        val session = runningSession(maxAutoRestarts = 2)
+        val gen = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
+        assertTrue(session.acceptUrl(gen, URL))
+        assertFalse(session.notePublicProbe(gen, URL, 530, "Origin Error"))
+        assertFalse(session.reachedUp)
+
+        val ignored = session.onEstablishedFailure(gen)
+        assertTrue(ignored is FailureEffect.Ignored)
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
+        assertTrue(session.serverRunning)
+
+        val exit = session.onProcessExit(gen)
+        assertTrue(exit is FailureEffect.KeptServer)
+        assertTrue(session.serverRunning)
+        assertFalse(session.ownsSession)
+        assertEquals(TunnelRunPhase.FAILED, session.phase)
+        assertNull(session.publicUrl)
+
+        val retry = session.beginTunnel(autoRestart = false)
+        assertNotNull(retry)
+        assertTrue(session.serverRunning)
+        assertEquals(TunnelRunPhase.STARTING, session.phase)
+    }
+
+    @Test
+    fun reconnectThatPrintsAnUnconfirmedUrlDoesNotStopTheServer() {
         val session = runningSession(maxAutoRestarts = 2)
         var gen = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
         assertTrue(session.acceptUrl(gen, URL))
+        assertTrue(session.notePublicProbe(gen, URL, 200, """{"ok":true}"""))
+        val first = session.onEstablishedFailure(gen)
+        assertTrue(first is FailureEffect.Restart)
+        assertTrue(session.reachedUp)
+
+        gen = session.beginTunnel(autoRestart = true) ?: error("restart was ignored")
+        assertTrue(session.reachedUp)
+        val next = "https://news-academic-easter-circus.trycloudflare.com"
+        assertTrue(session.acceptUrl(gen, next))
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
+        assertFalse(session.reachedUp)
+        assertFalse(session.notePublicProbe(gen, next, 530, "Origin Error"))
+
+        val exit = session.onProcessExit(gen)
+        assertTrue(exit is FailureEffect.KeptServer)
+        assertTrue(session.serverRunning)
+        assertFalse(session.ownsSession)
+    }
+
+    @Test
+    fun establishedTunnelRejectsEdgeErrorsThenReconnectsAndMayStop() {
+        val session = runningSession(maxAutoRestarts = 2)
+        var gen = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
+        assertTrue(session.acceptUrl(gen, URL))
+        assertFalse(session.reachedUp)
+        assertTrue(session.notePublicProbe(gen, URL, 200, """{"ok":true}"""))
+        assertTrue(session.reachedUp)
+        assertTrue(session.markDegraded(gen))
+        assertFalse(session.acceptUrl(gen, URL))
+        assertEquals(TunnelRunPhase.UNREACHABLE, session.phase)
+        assertTrue(session.reachedUp)
 
         val first = session.onEstablishedFailure(gen)
         assertTrue(first is FailureEffect.Restart)
@@ -113,9 +229,26 @@ class TunnelSessionTest {
     }
 
     @Test
+    fun userStopWhileConfirmingStillStopsTheBoundSession() {
+        val session = runningSession()
+        val gen = session.beginTunnel(autoRestart = false) ?: error("start was ignored")
+        assertTrue(session.acceptUrl(gen, URL))
+        assertEquals(TunnelRunPhase.CONFIRMING, session.phase)
+        assertFalse(session.reachedUp)
+        assertTrue(session.userRequestsStop())
+        assertFalse(session.serverRunning)
+        assertEquals(TunnelRunPhase.IDLE, session.phase)
+    }
+
+    @Test
     fun startupTimeoutIsLongerThanTheOldThirtySeconds() {
         assertTrue(TunnelTiming.STARTUP_TIMEOUT_MS > 30_000L)
         assertTrue(TunnelTiming.STARTUP_TIMEOUT_MS >= 90_000L)
+        assertEquals(0L, TunnelTiming.CONFIRM_INITIAL_DELAY_MS)
+        assertTrue(TunnelTiming.CONFIRM_RETRY_MS in 2_000L..5_000L)
+        assertEquals(60_000L, TunnelTiming.HEALTH_INTERVAL_MS)
+        assertTrue(TunnelTiming.HEALTH_INTERVAL_MS > TunnelTiming.CONFIRM_RETRY_MS)
+        assertEquals(15_000L, TunnelTiming.HEALTH_RETRY_MS)
     }
 
     @Test

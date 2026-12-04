@@ -35,7 +35,10 @@ class ShareService : Service() {
             if (!alive) {
                 return@setListener
             }
-            if (state.phase == ServerPhase.STOPPED && state.tunnelPhase !is TunnelPhase.Starting) {
+            if (state.phase == ServerPhase.STOPPED &&
+                state.tunnelPhase !is TunnelPhase.Starting &&
+                state.tunnelPhase !is TunnelPhase.Confirming
+            ) {
                 alive = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -88,6 +91,14 @@ class ShareService : Service() {
     private fun updateNotification(state: ShareUiState) {
         val text = when {
             state.tunnelPhase is TunnelPhase.Unreachable -> state.tunnelPhase.message
+            state.tunnelPhase is TunnelPhase.Confirming -> {
+                val url = state.publicUrl
+                if (url.isNullOrBlank()) {
+                    getString(R.string.tunnel_confirming)
+                } else {
+                    getString(R.string.tunnel_confirming) + "\n" + url
+                }
+            }
             state.publicUrl != null -> state.publicUrl
             state.phase == ServerPhase.RUNNING && state.lanHosts.isNotEmpty() ->
                 "http://${state.lanHosts.first()}:${state.port}/"

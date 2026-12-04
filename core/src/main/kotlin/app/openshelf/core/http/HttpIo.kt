@@ -9,7 +9,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 
-internal const val PRODUCT_VERSION = "0.1.15"
+internal const val PRODUCT_VERSION = "0.1.16"
 internal const val SERVER_PRODUCT = "QuickTempOpenServer/$PRODUCT_VERSION"
 
 internal sealed interface ByteRangeResult {
