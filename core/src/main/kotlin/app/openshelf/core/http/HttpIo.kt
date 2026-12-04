@@ -9,6 +9,9 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 
+internal const val PRODUCT_VERSION = "0.1.15"
+internal const val SERVER_PRODUCT = "QuickTempOpenServer/$PRODUCT_VERSION"
+
 internal sealed interface ByteRangeResult {
     data object None : ByteRangeResult
     data class Single(val start: Long, val end: Long) : ByteRangeResult
@@ -239,7 +242,7 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("Content-Type: ").append(contentType).append("\r\n")
         head.append("Transfer-Encoding: chunked\r\n")
         head.append("Connection: close\r\n")
-        head.append("Server: QuickTempOpenServer/0.1.14\r\n")
+        head.append("Server: ").append(SERVER_PRODUCT).append("\r\n")
         head.append("Referrer-Policy: no-referrer\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
         if (extra.none { it.first.equals("Cache-Control", ignoreCase = true) }) {
@@ -261,7 +264,7 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("Content-Type: ").append(contentType).append("\r\n")
         head.append("Content-Length: ").append(length).append("\r\n")
         head.append("Connection: close\r\n")
-        head.append("Server: QuickTempOpenServer/0.1.14\r\n")
+        head.append("Server: ").append(SERVER_PRODUCT).append("\r\n")
         head.append("Referrer-Policy: no-referrer\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
         if (extra.none { it.first.equals("Cache-Control", ignoreCase = true) }) {

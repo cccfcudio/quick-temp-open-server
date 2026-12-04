@@ -2,8 +2,10 @@ package app.openshelf.share
 
 import android.content.Context
 import android.net.ConnectivityManager
+import app.openshelf.core.tunnel.EdgeIp
 import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 
 object NetInfo {
@@ -24,6 +26,25 @@ object NetInfo {
             }
         }
         return hosts.distinct().sortedByDescending { privateLan(it) }
+    }
+
+    /**
+     * IPv4 when the active network has a usable IPv4 address, IPv6 when it is
+     * IPv6-only, otherwise cloudflared's auto selection.
+     */
+    fun edgeIpVersion(context: Context): String {
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return EdgeIp.AUTO
+            val network = cm.activeNetwork ?: return EdgeIp.AUTO
+            val props = cm.getLinkProperties(network) ?: return EdgeIp.AUTO
+            val addresses = ArrayList<InetAddress>()
+            for (link in props.linkAddresses) {
+                addresses.add(link.address)
+            }
+            EdgeIp.selectFrom(addresses)
+        } catch (_: Exception) {
+            EdgeIp.AUTO
+        }
     }
 
     fun dnsServers(context: Context): List<String> {

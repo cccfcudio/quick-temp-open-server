@@ -131,7 +131,7 @@ scripts/build-cloudflared-android.sh
 
 官方 `cloudflared-linux-arm64` 係靜態連結嘅 non-PIE `ET_EXEC`，Android 唔會執行，所以唔好直接放進套件。
 
-Quick Tunnel 指令係 `tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --url http://127.0.0.1:<port>`。上游喺未指定協定時會用 QUIC；手機上用 HTTP/2 較穩。`--dns-resolver-addrs` 只存在於具名隧道嘅 `tunnel run`，Quick Tunnel 用唔到，所以 DNS 改喺編譯進去嘅解析器。
+Quick Tunnel 指令係 `tunnel --no-autoupdate --protocol http2 --edge-ip-version <4|6|auto> --url http://127.0.0.1:<port>`。有可用 IPv4 時用 `4`（避免 IPv4-only Wi-Fi 卡住），只有 IPv6 時用 `6`，否則 `auto`。上游喺未指定協定時會用 QUIC；手機上用 HTTP/2 較穩。`--dns-resolver-addrs` 只存在於具名隧道嘅 `tunnel run`，Quick Tunnel 用唔到，所以 DNS 改喺編譯進去嘅解析器。
 
 ## 授權
 

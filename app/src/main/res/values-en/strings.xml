@@ -53,6 +53,8 @@
     <string name="tunnel_health_process_dead">cloudflared process exited</string>
     <string name="tunnel_health_http_fail">Public URL did not respond</string>
     <string name="tunnel_startup_timeout">Tunnel startup timed out</string>
+    <string name="tunnel_start_failed_server_kept">%1$s. The local server is still running. You can retry Try Cloudflare.</string>
+    <string name="tunnel_recent_log">Recent cloudflared log</string>
     <string name="tunnel_retrying">Temporarily unreachable, retrying (%1$d/%2$d)…</string>
     <string name="tunnel_reconnecting">Tunnel disconnected, auto-reconnecting (%1$d/%2$d)…</string>
     <string name="tunnel_exit">cloudflared exited (%1$d)</string>

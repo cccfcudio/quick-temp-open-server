@@ -2,6 +2,7 @@ package app.openshelf.share
 
 import android.content.Context
 import app.openshelf.core.tunnel.CloudflaredCommand
+import app.openshelf.core.tunnel.EdgeIp
 import app.openshelf.core.tunnel.TunnelLogParser
 import java.io.File
 import java.io.IOException
@@ -15,6 +16,7 @@ class CloudflaredRunner(private val context: Context) {
     fun start(
         originUrl: String,
         dnsServers: List<String> = emptyList(),
+        edgeIpVersion: String = EdgeIp.AUTO,
         onLog: (String) -> Unit,
         onUrl: (String) -> Unit,
         onExit: (Int) -> Unit,
@@ -23,7 +25,7 @@ class CloudflaredRunner(private val context: Context) {
         val home = File(context.filesDir, "cloudflared").apply { mkdirs() }
         val command = ArrayList<String>()
         command.add(binary.absolutePath)
-        command.addAll(CloudflaredCommand.arguments(originUrl))
+        command.addAll(CloudflaredCommand.arguments(originUrl, edgeIpVersion))
         val started = ProcessBuilder(command)
             .directory(home)
             .redirectErrorStream(true)
