@@ -151,8 +151,8 @@ class TunnelSession(
     }
 
     @Synchronized
-    fun beginTunnel(autoRestart: Boolean): Int? {
-        if (rateLimitRemainingMs() > 0L) {
+    fun beginTunnel(autoRestart: Boolean, named: Boolean = false): Int? {
+        if (!named && rateLimitRemainingMs() > 0L) {
             return null
         }
         if (!serverRunning) {
@@ -193,6 +193,33 @@ class TunnelSession(
         }
         val next = if (log.isEmpty()) cleaned else "$log\n$cleaned"
         log = if (next.length > LOG_LIMIT) next.takeLast(LOG_LIMIT) else next
+        return true
+    }
+
+    @Synchronized
+    fun clearRateLimit() {
+        rateLimitedUntilEpochMs = 0L
+        rateLimitStrikes = 0
+    }
+
+    /**
+     * Show [url] and mark the tunnel UP immediately (v0.1.12 fast-ready behavior),
+     * while background health checks still run on the steady interval.
+     */
+    @Synchronized
+    fun acceptUrlImmediately(generation: Int, url: String): Boolean {
+        if (!isCurrent(generation)) {
+            return false
+        }
+        if (publicUrl == url && (phase == TunnelRunPhase.UP || phase == TunnelRunPhase.UNREACHABLE)) {
+            return false
+        }
+        publicUrl = url
+        reachedUp = true
+        autoRestartAttempts = 0
+        rateLimitStrikes = 0
+        rateLimitedUntilEpochMs = 0L
+        phase = TunnelRunPhase.UP
         return true
     }
 
@@ -245,6 +272,24 @@ class TunnelSession(
         autoRestartAttempts = 0
         rateLimitStrikes = 0
         rateLimitedUntilEpochMs = 0L
+        phase = TunnelRunPhase.UP
+        return true
+    }
+
+    /**
+     * Marks a Named Tunnel as UP when cloudflared reports a registered connection
+     * and the user did not supply a custom URL to probe /healthz against.
+     */
+    @Synchronized
+    fun markNamedConnectedWithoutUrl(generation: Int): Boolean {
+        if (!isCurrent(generation)) {
+            return false
+        }
+        if (phase != TunnelRunPhase.STARTING) {
+            return false
+        }
+        reachedUp = true
+        autoRestartAttempts = 0
         phase = TunnelRunPhase.UP
         return true
     }

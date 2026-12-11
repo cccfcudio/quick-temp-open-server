@@ -468,6 +468,137 @@ input[type=checkbox] { width: 1.05rem; height: 1.05rem; accent-color: var(--acce
   .actions { top: var(--top); }
   .summary-row { flex-direction: column; }
 }
+.topbar-act { display: inline-flex; align-items: center; gap: 0.45rem; }
+.ro-badge {
+  font-size: 0.78rem;
+  font-weight: 700;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.dropzone {
+  border: 2px dashed var(--line);
+  border-radius: 14px;
+  padding: 1.1rem;
+  text-align: center;
+  background: var(--surface-2);
+  transition: border-color 140ms ease, background 140ms ease;
+  cursor: pointer;
+}
+.dropzone.over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.dropzone p { margin: 0.25rem 0; }
+.dropzone-title { font-weight: 700; font-size: 0.96rem; }
+.dropzone-hint { font-size: 0.84rem; color: var(--muted); }
+.notes-list { list-style: none; padding: 0; margin: 0.75rem 0 0; display: flex; flex-direction: column; gap: 0.55rem; }
+.note-item {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.7rem 0.85rem;
+  background: var(--surface-2);
+}
+.note-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.95rem;
+  margin: 0 0 0.45rem;
+}
+.note-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.note-acts { display: inline-flex; gap: 0.4rem; align-items: center; }
+.btn-sm { padding: 0.28rem 0.6rem; font-size: 0.82rem; border-radius: 8px; }
+.basket-grid {
+  list-style: none;
+  padding: 0;
+  margin: 0.65rem 0 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 0.65rem;
+}
+.basket-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.55rem;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.basket-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 112px;
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+  position: relative;
+}
+.basket-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.basket-name {
+  font-size: 0.84rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lb {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(10, 14, 20, 0.9);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+.lb[hidden] { display: none; }
+.lb-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  background: rgba(16, 19, 24, 0.75);
+  color: #fff;
+}
+.lb-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.lb-stage {
+  max-width: 94vw;
+  max-height: 78vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2.5rem;
+}
+.lb-stage img, .lb-stage video {
+  max-width: 94vw;
+  max-height: 78vh;
+  border-radius: 10px;
+  object-fit: contain;
+  background: #000;
+}
+.lb-nav {
+  position: fixed;
+  bottom: 1rem;
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 """.trimIndent()
 
@@ -500,8 +631,103 @@ internal fun loginPage(
     )
 }
 
-internal fun homePage(store: FileStore): String {
+internal fun homePage(
+    store: FileStore,
+    notes: List<NoteItem> = emptyList(),
+    readOnly: Boolean = false,
+    authEnabled: Boolean = false,
+    previewToken: String? = null,
+): String {
     val mounts = store.mounts()
+    val quickMount = mounts.firstOrNull { it.id == ShareDefaults.QUICK_SHARE_MOUNT_ID }
+    val dropMount = quickMount ?: mounts.firstOrNull()
+    val basketSection = if (quickMount != null) {
+        val entries = try {
+            store.list(quickMount.id, "").filterNot { it.directory }.sortedByDescending { it.modifiedEpochMs }.take(12)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (entries.isEmpty()) {
+            ""
+        } else {
+            val cards = buildString {
+                append("<ul class=\"basket-grid\">")
+                for (entry in entries) {
+                    val rawHref = Paths.joinUrl("/raw", quickMount.id, entry.name)
+                    val dlHref = "$rawHref?download=1"
+                    val kind = FileIcons.of(entry.name, false)
+                    val lbKind = when (kind) {
+                        FileIcon.IMAGE -> "image"
+                        FileIcon.VIDEO -> "video"
+                        else -> null
+                    }
+                    val thumbUrl = if (lbKind != null) {
+                        val base = Paths.joinUrl("/thumb", quickMount.id, entry.name) + "?edge=240"
+                        if (previewToken.isNullOrEmpty()) base else "$base&t=$previewToken"
+                    } else {
+                        null
+                    }
+                    append("<li class=\"basket-card\">")
+                    val lbAttr = if (lbKind != null) {
+                        " data-lightbox=\"$lbKind\" data-title=\"${esc(entry.name)}\" data-dl=\"${esc(dlHref)}\""
+                    } else {
+                        ""
+                    }
+                    append("<a class=\"basket-thumb\" href=\"").append(esc(rawHref)).append("\"").append(lbAttr).append(">")
+                    if (thumbUrl != null) {
+                        append("<img class=\"preview\" src=\"").append(esc(thumbUrl)).append("\" alt=\"\" decoding=\"async\">")
+                        if (kind == FileIcon.VIDEO) {
+                            append("<span class=\"badge\">▶</span>")
+                        }
+                    } else {
+                        append(iconSvg(kind))
+                    }
+                    append("</a>")
+                    append("<div class=\"basket-name\" title=\"").append(esc(entry.name)).append("\">").append(esc(entry.name)).append("</div>")
+                    append("<a class=\"btn btn-sm\" data-progress=\"開始下載…\" href=\"").append(esc(dlHref)).append("\">下載</a>")
+                    append("</li>")
+                }
+                append("</ul>")
+            }
+            val browseQuick = Paths.joinUrl("/browse", quickMount.id, "")
+            val zipQuick = Paths.joinUrl("/zip", quickMount.id, "")
+            """
+            <section class="panel">
+              <div class="summary-row">
+                <div>
+                  <h2>臨時分享籃（${esc(quickMount.displayName)}）</h2>
+                  <p class="note">手機剛分享入嚟嘅相片同檔案，撳一下即可預覽或下載。</p>
+                </div>
+                <div class="topbar-act">
+                  <a class="btn ghost btn-sm" href="${esc(browseQuick)}">全部項目</a>
+                  <a class="btn btn-sm" data-progress="開始打包分享籃…" href="${esc(zipQuick)}">全部打包 ZIP</a>
+                </div>
+              </div>
+              $cards
+            </section>
+            """.trimIndent()
+        }
+    } else {
+        ""
+    }
+
+    val quickDropSection = if (!readOnly && dropMount != null) {
+        """
+        <section class="panel">
+          <h2>快傳到手機（${esc(dropMount.displayName)}）</h2>
+          <div class="dropzone" id="quick-drop" data-mount="${esc(dropMount.id)}" data-dir="">
+            <p class="dropzone-title">拖放檔案到呢度，或者直接按 Ctrl+V 貼上截圖</p>
+            <p class="dropzone-hint">亦可以點擊揀選檔案，上載時即時顯示進度。</p>
+            <input type="file" id="quick-drop-input" multiple hidden>
+          </div>
+        </section>
+        """.trimIndent()
+    } else {
+        ""
+    }
+
+    val notesSection = notesPanel(notes, readOnly)
+
     val rows = if (mounts.isEmpty()) {
         "<p class=\"empty\">未有掛載任何資料夾。</p>"
     } else {
@@ -535,15 +761,65 @@ internal fun homePage(store: FileStore): String {
         }
     }
     return page(
-        "快速臨時開放伺服器",
-        """
+        title = "快速臨時開放伺服器",
+        body = """
+        $basketSection
+        $quickDropSection
+        $notesSection
         <section class="panel">
-          <h1>快速臨時開放伺服器</h1>
-          <p class="note">已掛載嘅本機資料夾。可多選或直接打包成個資料夾成 ZIP 下載。WebDAV 根目錄係 <code>/dav/</code>。</p>
+          <h1>已掛載資料夾</h1>
+          <p class="note">可多選或直接打包成個資料夾成 ZIP 下載。WebDAV 根目錄係 <code>/dav/</code>。</p>
           $rows
         </section>
         """.trimIndent(),
+        readOnly = readOnly,
+        authEnabled = authEnabled,
     )
+}
+
+private fun notesPanel(notes: List<NoteItem>, readOnly: Boolean): String {
+    val form = if (readOnly) {
+        ""
+    } else {
+        """
+        <form method="post" action="/api/notes" id="note-form">
+          <p><textarea name="text" id="note-input" rows="2" style="min-height:4.2rem" required placeholder="貼上文字、連結或驗證碼，傳送到手機…"></textarea></p>
+          <p class="topbar-act">
+            <button type="submit">傳送文字</button>
+          </p>
+        </form>
+        """.trimIndent()
+    }
+    val listHtml = if (notes.isEmpty()) {
+        "<p class=\"note\">暫無快傳文字。</p>"
+    } else {
+        buildString {
+            append("<ul class=\"notes-list\">")
+            for (note in notes) {
+                append("<li class=\"note-item\">")
+                append("<p class=\"note-body\">").append(esc(note.text)).append("</p>")
+                append("<div class=\"note-foot\">")
+                append("<span>").append(esc(note.from)).append(" · ").append(esc(TextFormat.clock(note.createdEpochMs))).append("</span>")
+                append("<span class=\"note-acts\">")
+                append("<button type=\"button\" class=\"ghost btn-sm\" data-copy-note=\"").append(esc(note.text)).append("\">複製</button>")
+                if (!readOnly) {
+                    append("<form method=\"post\" action=\"/api/notes/delete\" style=\"display:inline\">")
+                    append("<input type=\"hidden\" name=\"id\" value=\"").append(esc(note.id)).append("\">")
+                    append("<button type=\"submit\" class=\"danger btn-sm\">刪除</button>")
+                    append("</form>")
+                }
+                append("</span></div></li>")
+            }
+            append("</ul>")
+        }
+    }
+    return """
+        <section class="panel">
+          <h2>文字／剪貼簿快傳</h2>
+          $form
+          $listHtml
+        </section>
+    """.trimIndent()
 }
 
 internal fun browsePage(
@@ -555,27 +831,33 @@ internal fun browsePage(
     pickAll: Boolean,
     page: Int = 1,
     previewToken: String? = null,
+    readOnly: Boolean = false,
+    authEnabled: Boolean = false,
 ): String {
     val arranged = Listing.arrange(entries, options)
     val window = Listing.window(arranged, page, options.pageSize)
     val crumbs = breadcrumb(mountName, mountId, relative, options)
     val tools = listingTools(mountId, relative, options, window, pickAll)
-    val rows = listingTable(mountId, relative, options, window, pickAll, previewToken)
-    val upload = uploadForms(mountId, relative)
+    val rows = listingTable(mountId, relative, options, window, pickAll, previewToken, readOnly)
+    val uploadSection = if (readOnly) {
+        ""
+    } else {
+        "<section class=\"panel\">\n${uploadForms(mountId, relative)}\n</section>"
+    }
     val heading = if (relative.isEmpty()) mountName else relative.substringAfterLast('/')
     return page(
-        mountName,
-        """
+        title = mountName,
+        body = """
         <section class="panel">
           $crumbs
           <h1>${esc(heading)}</h1>
           $tools
           $rows
         </section>
-        <section class="panel">
-          $upload
-        </section>
+        $uploadSection
         """.trimIndent(),
+        readOnly = readOnly,
+        authEnabled = authEnabled,
     )
 }
 
@@ -814,6 +1096,7 @@ private fun listingTable(
     window: ListingWindow<FileEntry>,
     pickAll: Boolean,
     previewToken: String?,
+    readOnly: Boolean = false,
 ): String {
     val entries = window.items
     val body = buildString {
@@ -848,7 +1131,18 @@ private fun listingTable(
                     append(previewMark(kind, null)).append(esc(entry.name)).append("/</a>")
                 } else {
                     val href = Paths.joinUrl("/raw", mountId, child)
-                    append("<a class=\"file-link\" href=\"").append(esc(href)).append("\">")
+                    val dlHref = "$href?download=1"
+                    val lbKind = when (kind) {
+                        FileIcon.IMAGE -> "image"
+                        FileIcon.VIDEO -> "video"
+                        else -> null
+                    }
+                    val lbAttr = if (lbKind != null) {
+                        " data-lightbox=\"$lbKind\" data-title=\"${esc(entry.name)}\" data-dl=\"${esc(dlHref)}\""
+                    } else {
+                        ""
+                    }
+                    append("<a class=\"file-link\" href=\"").append(esc(href)).append("\"").append(lbAttr).append(">")
                     append(previewMark(kind, thumb)).append(esc(entry.name)).append("</a>")
                 }
                 append("<div class=\"meta\"><span>")
@@ -856,6 +1150,12 @@ private fun listingTable(
                 append("</span><span>")
                 append(esc(TextFormat.clock(entry.modifiedEpochMs)))
                 append("</span></div><div class=\"act\">")
+                if (!readOnly) {
+                    append("<button type=\"button\" class=\"ghost btn-sm\" data-rename-mount=\"")
+                    append(esc(mountId)).append("\" data-rename-path=\"").append(esc(child))
+                    append("\" data-rename-name=\"").append(esc(entry.name))
+                    append("\" data-rename-back=\"").append(esc(relative)).append("\">改名</button> ")
+                }
                 if (entry.directory) {
                     val zipSub = Paths.joinUrl("/zip", mountId, child)
                     append("<a class=\"btn ghost\" data-progress=\"開始打包資料夾…\" href=\"").append(esc(zipSub)).append("\">打包 ZIP</a>")
@@ -868,6 +1168,11 @@ private fun listingTable(
             append("</ul>")
         }
     }
+    val deleteBtn = if (readOnly) {
+        ""
+    } else {
+        """<button type="submit" class="danger" name="action" value="delete" data-progress="正在刪除…">刪除所選</button>"""
+    }
     return """
         <form id="batch" method="post" action="/batch">
           <input type="hidden" name="op" value="">
@@ -876,7 +1181,7 @@ private fun listingTable(
             <button type="submit" form="batch" formaction="/download" data-progress="正在準備下載…">下載所選</button>
             <button type="submit" form="batch" formaction="/zip" data-progress="開始打包…">打包 ZIP</button>
             <button type="submit" class="ghost" name="action" value="paths">顯示路徑</button>
-            <button type="submit" class="danger" name="action" value="delete" data-progress="正在刪除…">刪除所選</button>
+            $deleteBtn
           </div>
           $body
         </form>
@@ -887,11 +1192,15 @@ private fun listingTable(
 private fun uploadForms(mountId: String, relative: String): String {
     return """
         <div class="split">
-          <form method="post" action="/upload" enctype="multipart/form-data">
-            <h2>上載</h2>
+          <form method="post" action="/upload" enctype="multipart/form-data" id="upload-form" data-mount="${esc(mountId)}" data-dir="${esc(relative)}">
+            <h2>上載（支援拖放及 Ctrl+V 貼圖）</h2>
             <input type="hidden" name="mount" value="${esc(mountId)}">
             <input type="hidden" name="dir" value="${esc(relative)}">
-            <p><input type="file" name="file" multiple required></p>
+            <div class="dropzone" id="quick-drop" data-mount="${esc(mountId)}" data-dir="${esc(relative)}">
+              <p class="dropzone-title">拖放檔案到呢度，或者直接按 Ctrl+V 貼上截圖</p>
+              <p class="dropzone-hint">亦可以用下面揀選檔案，即時顯示上載進度。</p>
+            </div>
+            <p><input type="file" name="file" id="quick-drop-input" multiple required></p>
             <p><button type="submit">上載</button></p>
           </form>
           <form method="post" action="/mkdir">
@@ -1029,7 +1338,18 @@ private fun wireKind(kind: FileKind?): String = when (kind) {
     FileKind.OTHER -> "other"
 }
 
-private fun page(title: String, body: String): String {
+private fun page(
+    title: String,
+    body: String,
+    readOnly: Boolean = false,
+    authEnabled: Boolean = false,
+): String {
+    val roBadge = if (readOnly) """<span class="ro-badge">唯讀</span>""" else ""
+    val logoutBtn = if (authEnabled) {
+        """<form method="post" action="/logout" style="display:inline"><button type="submit" class="ghost btn-sm">登出</button></form>"""
+    } else {
+        ""
+    }
     return """
         <!DOCTYPE html>
         <html lang="zh-Hant">
@@ -1052,7 +1372,11 @@ private fun page(title: String, body: String): String {
         <body>
         <header class="topbar">
           <a class="brand" href="/"><span class="mark" aria-hidden="true">快</span><span class="brand-name">快速臨時開放伺服器</span></a>
-          <button type="button" class="ghost" id="theme">外觀</button>
+          <div class="topbar-act">
+            $roBadge
+            $logoutBtn
+            <button type="button" class="ghost btn-sm" id="theme">外觀</button>
+          </div>
         </header>
         <div id="progress" hidden>
           <div class="progress-head">
@@ -1066,6 +1390,19 @@ private fun page(title: String, body: String): String {
         <main>
         $body
         </main>
+        <div class="lb" id="lightbox" hidden role="dialog" aria-modal="true">
+          <div class="lb-bar">
+            <span class="lb-title" id="lb-title"></span>
+            <a class="btn btn-sm" id="lb-dl" href="#">下載原圖</a>
+            <button type="button" class="ghost btn-sm" id="lb-close" aria-label="關閉">關閉</button>
+          </div>
+          <div class="lb-stage" id="lb-stage"></div>
+          <div class="lb-nav">
+            <button type="button" class="ghost btn-sm" id="lb-prev">← 上一個</button>
+            <span id="lb-pos" style="color:#fff;font-size:0.88rem"></span>
+            <button type="button" class="ghost btn-sm" id="lb-next">下一個 →</button>
+          </div>
+        </div>
         <script>
         (function () {
           var bar = document.getElementById("progress");
@@ -1265,6 +1602,263 @@ private fun page(title: String, body: String): String {
               });
             }
           }
+
+          var bar = document.getElementById("progress");
+          var labelEl = document.getElementById("progress-label");
+          var pctEl = document.getElementById("progress-pct");
+          var fillEl = document.getElementById("progress-fill");
+          var metaEl = document.getElementById("progress-meta");
+          function showBar(label, pct, meta) {
+            if (!bar) return;
+            var p = Math.max(0, Math.min(100, Math.round(pct || 0)));
+            bar.hidden = false;
+            if (labelEl) labelEl.textContent = label || "";
+            if (pctEl) pctEl.textContent = p + "%";
+            if (fillEl) fillEl.style.width = p + "%";
+            if (metaEl) metaEl.textContent = meta || "";
+          }
+          function fmtB(n) {
+            if (!n || n <= 0) return "";
+            if (n < 1024) return n + " B";
+            if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+            if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+            return (n / 1073741824).toFixed(2) + " GB";
+          }
+          function uploadFiles(mount, dir, fileList) {
+            if (!mount || !fileList || !fileList.length) return;
+            var fd = new FormData();
+            fd.append("mount", mount);
+            fd.append("dir", dir || "");
+            var names = [];
+            for (var i = 0; i < fileList.length; i++) {
+              var f = fileList[i];
+              var fname = f.name;
+              if (!fname || fname === "image.png" || fname === "blob") {
+                var d = new Date();
+                var pad = function (v) { return v < 10 ? "0" + v : "" + v; };
+                var ext = (f.type && f.type.indexOf("jpeg") >= 0) ? "jpg" :
+                  (f.type && f.type.indexOf("webp") >= 0) ? "webp" : "png";
+                fname = "paste-" + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) +
+                  "-" + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) +
+                  (fileList.length > 1 ? "-" + (i + 1) : "") + "." + ext;
+              }
+              fd.append("file", f, fname);
+              names.push(fname);
+            }
+            var xhr = new XMLHttpRequest();
+            xhr.open("POST", "/upload", true);
+            xhr.setRequestHeader("X-Requested-With", "fetch");
+            xhr.setRequestHeader("Accept", "application/json");
+            showBar("正在上載 " + names.length + " 個檔案…", 0, names[0] || "");
+            xhr.upload.onprogress = function (ev) {
+              if (ev.lengthComputable && ev.total > 0) {
+                var pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+                showBar("正在上載 " + names.length + " 個檔案…", pct, fmtB(ev.loaded) + " / " + fmtB(ev.total));
+              }
+            };
+            xhr.onload = function () {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                showBar("上載完成（" + names.length + " 個檔案）", 100, names.join(", "));
+                setTimeout(function () { location.reload(); }, 500);
+              } else {
+                showBar("上載失敗（HTTP " + xhr.status + "）", 0, xhr.responseText || "");
+              }
+            };
+            xhr.onerror = function () {
+              showBar("上載中斷，請檢查連線", 0, "");
+            };
+            xhr.send(fd);
+          }
+
+          var drop = document.getElementById("quick-drop");
+          var dropInput = document.getElementById("quick-drop-input");
+          var uploadForm = document.getElementById("upload-form");
+          if (drop) {
+            var dMount = drop.getAttribute("data-mount") || "";
+            var dDir = drop.getAttribute("data-dir") || "";
+            drop.addEventListener("click", function () {
+              if (dropInput) dropInput.click();
+            });
+            ["dragenter", "dragover"].forEach(function (evName) {
+              drop.addEventListener(evName, function (ev) {
+                ev.preventDefault();
+                drop.classList.add("over");
+              });
+            });
+            ["dragleave", "drop"].forEach(function (evName) {
+              drop.addEventListener(evName, function (ev) {
+                ev.preventDefault();
+                drop.classList.remove("over");
+              });
+            });
+            drop.addEventListener("drop", function (ev) {
+              if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+                uploadFiles(dMount, dDir, ev.dataTransfer.files);
+              }
+            });
+            if (dropInput) {
+              dropInput.addEventListener("change", function () {
+                if (!dropInput.files || !dropInput.files.length) return;
+                if (!uploadForm) {
+                  uploadFiles(dMount, dDir, dropInput.files);
+                } else {
+                  var hint = drop.querySelector(".dropzone-hint");
+                  if (hint) hint.textContent = "已揀選 " + dropInput.files.length + " 個檔案，按「上載」開始。";
+                }
+              });
+            }
+            window.addEventListener("paste", function (ev) {
+              var cd = ev.clipboardData;
+              if (!cd) return;
+              var pastedFiles = [];
+              if (cd.files && cd.files.length) {
+                for (var i = 0; i < cd.files.length; i++) pastedFiles.push(cd.files[i]);
+              } else if (cd.items) {
+                for (var j = 0; j < cd.items.length; j++) {
+                  if (cd.items[j].kind === "file") {
+                    var pf = cd.items[j].getAsFile();
+                    if (pf) pastedFiles.push(pf);
+                  }
+                }
+              }
+              if (pastedFiles.length > 0) {
+                ev.preventDefault();
+                uploadFiles(dMount, dDir, pastedFiles);
+              }
+            });
+          }
+          if (uploadForm && dropInput) {
+            uploadForm.addEventListener("submit", function (ev) {
+              if (!dropInput.files || !dropInput.files.length) return;
+              ev.preventDefault();
+              uploadFiles(
+                uploadForm.getAttribute("data-mount") || "",
+                uploadForm.getAttribute("data-dir") || "",
+                dropInput.files
+              );
+            });
+          }
+
+          document.addEventListener("click", function (ev) {
+            var target = ev.target;
+            if (!target || !target.closest) return;
+            var copyBtn = target.closest("[data-copy-note]");
+            if (copyBtn) {
+              var txt = copyBtn.getAttribute("data-copy-note") || "";
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(txt).then(function () {
+                  copyBtn.textContent = "已複製";
+                  setTimeout(function () { copyBtn.textContent = "複製"; }, 1200);
+                }).catch(function () {});
+              } else {
+                var ta = document.createElement("textarea");
+                ta.value = txt;
+                document.body.appendChild(ta);
+                ta.select();
+                try { document.execCommand("copy"); copyBtn.textContent = "已複製"; } catch (e) {}
+                document.body.removeChild(ta);
+                setTimeout(function () { copyBtn.textContent = "複製"; }, 1200);
+              }
+              return;
+            }
+            var renameBtn = target.closest("[data-rename-mount]");
+            if (renameBtn) {
+              var curName = renameBtn.getAttribute("data-rename-name") || "";
+              var nextName = window.prompt("輸入新名稱：", curName);
+              if (!nextName || nextName.trim() === "" || nextName.trim() === curName) return;
+              var body = "mount=" + encodeURIComponent(renameBtn.getAttribute("data-rename-mount") || "") +
+                "&path=" + encodeURIComponent(renameBtn.getAttribute("data-rename-path") || "") +
+                "&back=" + encodeURIComponent(renameBtn.getAttribute("data-rename-back") || "") +
+                "&name=" + encodeURIComponent(nextName.trim());
+              fetch("/rename", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: {
+                  "Content-Type": "application/x-www-form-urlencoded",
+                  "X-Requested-With": "fetch",
+                  "Accept": "application/json"
+                },
+                body: body
+              }).then(function (res) {
+                if (res.ok) location.reload();
+                else res.text().then(function (t) { window.alert("改名失敗：" + t); });
+              }).catch(function () { window.alert("改名失敗"); });
+            }
+          });
+
+          var lb = document.getElementById("lightbox");
+          var lbStage = document.getElementById("lb-stage");
+          var lbTitle = document.getElementById("lb-title");
+          var lbDl = document.getElementById("lb-dl");
+          var lbPos = document.getElementById("lb-pos");
+          var lbPrev = document.getElementById("lb-prev");
+          var lbNext = document.getElementById("lb-next");
+          var lbClose = document.getElementById("lb-close");
+          var lbItems = Array.prototype.slice.call(document.querySelectorAll("a[data-lightbox]"));
+          var lbIndex = -1;
+          function stopStageMedia() {
+            if (!lbStage) return;
+            var vids = lbStage.querySelectorAll("video");
+            for (var vi = 0; vi < vids.length; vi++) {
+              try { vids[vi].pause(); vids[vi].removeAttribute("src"); vids[vi].load(); } catch (e) {}
+            }
+            lbStage.innerHTML = "";
+          }
+          function closeLb() {
+            if (!lb) return;
+            lb.hidden = true;
+            stopStageMedia();
+            lbIndex = -1;
+          }
+          function showLb(idx) {
+            if (!lb || !lbStage || !lbItems.length) return;
+            lbIndex = (idx + lbItems.length) % lbItems.length;
+            var el = lbItems[lbIndex];
+            var kind = el.getAttribute("data-lightbox");
+            var href = el.getAttribute("href") || "";
+            var title = el.getAttribute("data-title") || "";
+            var dl = el.getAttribute("data-dl") || href;
+            if (lbTitle) lbTitle.textContent = title;
+            if (lbDl) lbDl.setAttribute("href", dl);
+            if (lbPos) lbPos.textContent = (lbIndex + 1) + " / " + lbItems.length;
+            stopStageMedia();
+            if (kind === "video") {
+              var v = document.createElement("video");
+              v.src = href;
+              v.controls = true;
+              v.autoplay = true;
+              lbStage.appendChild(v);
+            } else {
+              var img = document.createElement("img");
+              img.src = href;
+              img.alt = title;
+              lbStage.appendChild(img);
+            }
+            lb.hidden = false;
+          }
+          for (var li = 0; li < lbItems.length; li++) {
+            (function (index) {
+              lbItems[index].addEventListener("click", function (ev) {
+                if (ev.metaKey || ev.ctrlKey || ev.shiftKey) return;
+                ev.preventDefault();
+                showLb(index);
+              });
+            })(li);
+          }
+          if (lbClose) lbClose.addEventListener("click", closeLb);
+          if (lbPrev) lbPrev.addEventListener("click", function () { showLb(lbIndex - 1); });
+          if (lbNext) lbNext.addEventListener("click", function () { showLb(lbIndex + 1); });
+          if (lb) {
+            lb.addEventListener("click", function (ev) {
+              if (ev.target === lb) closeLb();
+            });
+          }
+          window.addEventListener("keydown", function (ev) {
+            if (!lb || lb.hidden) return;
+            if (ev.key === "Escape") closeLb();
+            else if (ev.key === "ArrowLeft") showLb(lbIndex - 1);
+            else if (ev.key === "ArrowRight") showLb(lbIndex + 1);
+          });
         })();
         </script>
         </body></html>

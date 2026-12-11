@@ -250,7 +250,7 @@ class ShareHttpServerTest {
         withServer { server, _ ->
             val response = exchange(server.port, request("GET", "/healthz"))
             assertEquals(200, response.status)
-            assertEquals("QuickTempOpenServer/0.1.18", response.headers["server"])
+            assertEquals("QuickTempOpenServer/0.1.19", response.headers["server"])
             assertEquals("""{"ok":true}""", response.body.toString(Charsets.UTF_8))
         }
     }

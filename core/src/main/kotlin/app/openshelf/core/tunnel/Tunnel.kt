@@ -16,6 +16,42 @@ object TunnelLogParser {
     }
 
     fun findUrl(line: String): String? = urlPattern.find(clean(line))?.value
+
+    /** Matches cloudflared's log message when a named tunnel establishes a connection to Cloudflare edge. */
+    fun isNamedTunnelConnected(line: String): Boolean {
+        val text = clean(line)
+        return text.contains("Registered tunnel connection", ignoreCase = true) ||
+            text.contains("Connection registered", ignoreCase = true)
+    }
+}
+
+object TunnelUrl {
+    /**
+     * Normalizes a user-supplied custom domain/URL for a Cloudflare Named Tunnel.
+     * Accepts "phone.example.com" or "https://phone.example.com/" and returns "https://phone.example.com".
+     * Returns null if blank or invalid.
+     */
+    fun normalizeCustomUrl(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return null
+        }
+        val withScheme = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+            trimmed.contains("://") -> return null
+            else -> "https://$trimmed"
+        }
+        val cleaned = withScheme.trimEnd('/')
+        val hostPart = cleaned.removePrefix("https://").substringBefore('/').substringBefore('?').substringBefore('#')
+        if (hostPart.isEmpty() || hostPart.any { it.isWhitespace() || it == '@' || it == '\\' }) {
+            return null
+        }
+        if (!hostPart.contains('.')) {
+            return null
+        }
+        return "https://$hostPart"
+    }
 }
 
 object EdgeIp {
@@ -91,6 +127,28 @@ object CloudflaredCommand {
             "info",
             "--url",
             originUrl,
+        )
+    }
+
+    /**
+     * Builds arguments for a Cloudflare Named Tunnel using a connector token.
+     * The token itself is passed via TUNNEL_TOKEN environment variable so it does not appear in process args.
+     */
+    fun namedArguments(edgeIpVersion: String = EdgeIp.AUTO): List<String> {
+        val ipVersion = when (edgeIpVersion) {
+            EdgeIp.V4, EdgeIp.V6, EdgeIp.AUTO -> edgeIpVersion
+            else -> EdgeIp.AUTO
+        }
+        return listOf(
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            "http2",
+            "--edge-ip-version",
+            ipVersion,
+            "--loglevel",
+            "info",
+            "run",
         )
     }
 }

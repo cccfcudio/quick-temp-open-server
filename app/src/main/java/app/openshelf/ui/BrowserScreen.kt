@@ -76,8 +76,11 @@ fun BrowserScreen(
     onZipFolderRow: (BrowserRow) -> Unit,
     onDownload: (String) -> Unit,
     onDownloadSelected: () -> Unit,
+    onRename: (BrowserRow.EntryRow, String) -> Unit = { _, _ -> },
 ) {
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
+    var renameTarget by androidx.compose.runtime.remember { mutableStateOf<BrowserRow.EntryRow?>(null) }
+    var renameText by rememberSaveable { mutableStateOf("") }
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -93,6 +96,36 @@ fun BrowserScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
+    val currentRename = renameTarget
+    if (currentRename != null) {
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text(stringResource(R.string.rename_title)) },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text(stringResource(R.string.rename_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val next = renameText.trim()
+                        renameTarget = null
+                        if (next.isNotEmpty()) {
+                            onRename(currentRename, next)
+                        }
+                    },
+                ) { Text(stringResource(R.string.rename)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text(stringResource(R.string.cancel)) }
             },
         )
     }
@@ -162,6 +195,10 @@ fun BrowserScreen(
                                     onToggleSelect = onToggleSelect,
                                     onDownload = onDownload,
                                     onZipFolderRow = onZipFolderRow,
+                                    onRequestRename = { entry ->
+                                        renameText = entry.entry.name
+                                        renameTarget = entry
+                                    },
                                     mountId = mountId,
                                     folder = folder,
                                 )
@@ -430,6 +467,7 @@ private fun BrowserLine(
     onToggleSelect: (String) -> Unit,
     onDownload: (String) -> Unit,
     onZipFolderRow: (BrowserRow) -> Unit,
+    onRequestRename: (BrowserRow.EntryRow) -> Unit,
     mountId: String?,
     folder: String,
 ) {
@@ -492,6 +530,11 @@ private fun BrowserLine(
             Text(detail, style = MaterialTheme.typography.bodySmall)
         }
         if (!selecting) {
+            if (row is BrowserRow.EntryRow) {
+                TextButton(onClick = { onRequestRename(row) }) {
+                    Text(stringResource(R.string.rename))
+                }
+            }
             if (fileName != null) {
                 TextButton(onClick = { onDownload(fileName) }) {
                     Text(stringResource(R.string.download_file))

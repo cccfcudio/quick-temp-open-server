@@ -2,18 +2,20 @@ package app.openshelf
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
@@ -21,6 +23,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -33,8 +37,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -51,12 +55,19 @@ import app.openshelf.ui.BrowserScreen
 import app.openshelf.ui.HomeScreen
 import app.openshelf.ui.MpcImportDialog
 import app.openshelf.ui.OpenShelfTheme
+import app.openshelf.ui.SettingsScreen
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val pendingShareIntent = MutableStateFlow<Intent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null && isShareIntent(intent)) {
+            pendingShareIntent.value = intent
+        }
         setContent {
             OpenShelfTheme {
                 val vm: ShelfViewModel = viewModel()
@@ -65,7 +76,15 @@ class MainActivity : ComponentActivity() {
                 val username by vm.username.collectAsStateWithLifecycle()
                 val password by vm.password.collectAsStateWithLifecycle()
                 val port by vm.port.collectAsStateWithLifecycle()
+                val readOnly by vm.readOnly.collectAsStateWithLifecycle()
+                val autoStopMinutes by vm.autoStopMinutes.collectAsStateWithLifecycle()
+                val tunnelMode by vm.tunnelMode.collectAsStateWithLifecycle()
+                val tunnelToken by vm.tunnelToken.collectAsStateWithLifecycle()
+                val tunnelCustomUrl by vm.tunnelCustomUrl.collectAsStateWithLifecycle()
                 val share by vm.share.collectAsStateWithLifecycle()
+                val notes by vm.notes.collectAsStateWithLifecycle()
+                val activity by vm.activity.collectAsStateWithLifecycle()
+                val quickShareCount by vm.quickShareCount.collectAsStateWithLifecycle()
                 val browser by vm.browser.collectAsStateWithLifecycle()
                 val listing by vm.listing.collectAsStateWithLifecycle()
                 val selecting by vm.selecting.collectAsStateWithLifecycle()
@@ -74,6 +93,7 @@ class MainActivity : ComponentActivity() {
                 val zip by vm.zip.collectAsStateWithLifecycle()
                 val download by vm.download.collectAsStateWithLifecycle()
                 val updateStatus by vm.updateStatus.collectAsStateWithLifecycle()
+                val incomingShare by pendingShareIntent.collectAsStateWithLifecycle()
                 val snackbar = remember { SnackbarHostState() }
                 val scope = rememberCoroutineScope()
                 var showKeepAlive by remember { mutableStateOf(false) }
@@ -103,6 +123,13 @@ class MainActivity : ComponentActivity() {
                     val uri = result.data?.data ?: return@rememberLauncherForActivityResult
                     vm.addTree(uri, result.data)
                 }
+                val quickSharePicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenMultipleDocuments(),
+                ) { uris ->
+                    if (uris.isNotEmpty()) {
+                        vm.importSharedUris(uris)
+                    }
+                }
                 val jsonPicker = rememberLauncherForActivityResult(
                     ActivityResultContracts.OpenDocument(),
                 ) { uri ->
@@ -114,6 +141,11 @@ class MainActivity : ComponentActivity() {
                     ActivityResultContracts.StartActivityForResult(),
                 ) { result ->
                     vm.finishMpcPick(result.data?.data, result.data)
+                }
+                LaunchedEffect(incomingShare) {
+                    val shareIntent = incomingShare ?: return@LaunchedEffect
+                    pendingShareIntent.value = null
+                    handleShareIntent(shareIntent, vm)
                 }
                 LaunchedEffect(mpcPick?.token) {
                     val pick = mpcPick ?: return@LaunchedEffect
@@ -171,9 +203,15 @@ class MainActivity : ComponentActivity() {
                         vm.goBack()
                     }
                 }
-                fun copy(text: String) {
+                fun copy(text: String, sensitive: Boolean = false) {
                     val clipboard = getSystemService(ClipboardManager::class.java)
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Quick Temp Open Server", text))
+                    val clip = ClipData.newPlainText("Quick Temp Open Server", text)
+                    if (sensitive && Build.VERSION.SDK_INT >= 33) {
+                        clip.description.extras = PersistableBundle().apply {
+                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        }
+                    }
+                    clipboard.setPrimaryClip(clip)
                     scope.launch { snackbar.showSnackbar(getString(R.string.copied)) }
                 }
                 fun beginStartShare() {
@@ -262,15 +300,16 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                 }
-                if (showUpdatePrompt && availableUpdate != null) {
+                if (showUpdatePrompt) {
+                    val update = availableUpdate!!
                     AlertDialog(
-                        onDismissRequest = { dismissedUpdateTag = availableUpdate.latestTag },
+                        onDismissRequest = { dismissedUpdateTag = update.latestTag },
                         title = { Text(getString(R.string.update_prompt_title)) },
                         text = {
                             Text(
                                 getString(
                                     R.string.update_prompt_body,
-                                    availableUpdate.latestTag,
+                                    update.latestTag,
                                     BuildConfig.VERSION_NAME,
                                 ),
                             )
@@ -278,15 +317,15 @@ class MainActivity : ComponentActivity() {
                         confirmButton = {
                             TextButton(
                                 onClick = {
-                                    uriHandler.openUri(availableUpdate.releaseUrl)
-                                    dismissedUpdateTag = availableUpdate.latestTag
+                                    uriHandler.openUri(update.releaseUrl)
+                                    dismissedUpdateTag = update.latestTag
                                 },
                             ) {
                                 Text(getString(R.string.update_open_release))
                             }
                         },
                         dismissButton = {
-                            TextButton(onClick = { dismissedUpdateTag = availableUpdate.latestTag }) {
+                            TextButton(onClick = { dismissedUpdateTag = update.latestTag }) {
                                 Text(getString(R.string.update_prompt_later))
                             }
                         },
@@ -294,6 +333,30 @@ class MainActivity : ComponentActivity() {
                 }
                 Scaffold(
                     snackbarHost = { SnackbarHost(snackbar) },
+                    bottomBar = {
+                        if (screen != ShelfScreen.About) {
+                            NavigationBar {
+                                NavigationBarItem(
+                                    selected = screen == ShelfScreen.Home,
+                                    onClick = vm::openHome,
+                                    icon = { Text("⚡") },
+                                    label = { Text(getString(R.string.tab_control)) },
+                                )
+                                NavigationBarItem(
+                                    selected = screen is ShelfScreen.Browser,
+                                    onClick = vm::openBrowser,
+                                    icon = { Text("📁") },
+                                    label = { Text(getString(R.string.tab_files)) },
+                                )
+                                NavigationBarItem(
+                                    selected = screen == ShelfScreen.Settings,
+                                    onClick = vm::openSettings,
+                                    icon = { Text("⚙") },
+                                    label = { Text(getString(R.string.tab_settings)) },
+                                )
+                            }
+                        }
+                    },
                 ) { padding ->
                     Box(
                         modifier = Modifier.fillMaxSize().padding(padding),
@@ -306,14 +369,24 @@ class MainActivity : ComponentActivity() {
                                     username = username,
                                     password = password,
                                     port = port,
+                                    readOnly = readOnly,
+                                    tunnelMode = tunnelMode,
+                                    tunnelToken = tunnelToken,
+                                    tunnelCustomUrl = tunnelCustomUrl,
                                     share = share,
                                     zip = zip,
                                     download = download,
-                                    batteryExempt = batteryExempt,
-                                    onUsername = vm::setUsername,
-                                    onPassword = vm::setPassword,
-                                    onGeneratePassword = vm::generatePassword,
-                                    onPort = vm::setPort,
+                                    quickShareCount = quickShareCount,
+                                    notes = notes,
+                                    onTunnelMode = vm::setTunnelMode,
+                                    onTunnelToken = vm::setTunnelToken,
+                                    onTunnelCustomUrl = vm::setTunnelCustomUrl,
+                                    onPickQuickShare = { quickSharePicker.launch(arrayOf("*/*")) },
+                                    onOpenQuickShare = vm::openQuickShareBasket,
+                                    onClearQuickShare = vm::clearQuickShareBasket,
+                                    onAddNote = vm::addNote,
+                                    onDeleteNote = vm::deleteNote,
+                                    onClearNotes = vm::clearNotes,
                                     onPick = { relative -> picker.launch(SafIntents.openTree(relative)) },
                                     onImportMpc = {
                                         jsonPicker.launch(
@@ -331,15 +404,34 @@ class MainActivity : ComponentActivity() {
                                     onStart = { beginStartShare() },
                                     onStop = vm::stopSharing,
                                     onStartTunnel = vm::startTunnel,
+                                    onRetryTunnelNow = vm::retryTunnelNow,
                                     onStopTunnel = vm::stopTunnel,
                                     onRefreshLan = vm::refreshLan,
-                                    onBrowse = vm::openBrowser,
-                                    onAbout = vm::openAbout,
-                                    onBattery = { openBatterySettings() },
-                                    onCopy = { copy(it) },
+                                    onCopy = { text, sensitive -> copy(text, sensitive) },
                                     loginLink = vm::loginLink,
+                                )
+                                ShelfScreen.Settings -> SettingsScreen(
+                                    username = username,
+                                    password = password,
+                                    port = port,
+                                    readOnly = readOnly,
+                                    autoStopMinutes = autoStopMinutes,
+                                    share = share,
+                                    activity = activity,
+                                    batteryExempt = batteryExempt,
                                     updateStatus = updateStatus,
+                                    onUsername = vm::setUsername,
+                                    onPassword = vm::setPassword,
+                                    onGeneratePassword = vm::generatePassword,
+                                    onRevokeSessions = vm::revokeAllSessions,
+                                    onPort = vm::setPort,
+                                    onReadOnly = vm::setReadOnly,
+                                    onAutoStopMinutes = vm::setAutoStopMinutes,
+                                    onClearActivity = vm::clearActivity,
+                                    onBattery = { openBatterySettings() },
+                                    onCopy = { text, sensitive -> copy(text, sensitive) },
                                     onCheckUpdates = vm::checkForUpdates,
+                                    onAbout = vm::openAbout,
                                 )
                                 ShelfScreen.About -> AboutScreen(
                                     onBack = vm::goBack,
@@ -382,7 +474,7 @@ class MainActivity : ComponentActivity() {
                                         onSelectAll = vm::selectAll,
                                         onClearSelection = vm::clearSelection,
                                         onDelete = vm::deleteSelected,
-                                        onCopyPaths = { copy(vm.selectedPathText()) },
+                                        onCopyPaths = { copy(vm.selectedPathText(), false) },
                                         onSharePaths = vm::shareSelectedPaths,
                                         onZipSelected = vm::zipSelected,
                                         onZipFolder = vm::zipCurrentFolder,
@@ -394,6 +486,7 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onDownload = vm::downloadFile,
                                         onDownloadSelected = vm::downloadSelected,
+                                        onRename = vm::renameEntry,
                                     )
                                 }
                             }
@@ -404,8 +497,55 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isShareIntent(intent)) {
+            pendingShareIntent.value = intent
+        }
+    }
+
+    private fun isShareIntent(intent: Intent?): Boolean {
+        val action = intent?.action ?: return false
+        return action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE
+    }
+
+    private fun handleShareIntent(intent: Intent, vm: ShelfViewModel) {
+        val uris = ArrayList<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                val stream = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (stream != null) {
+                    uris.add(stream)
+                } else {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+                    if (!sharedText.isNullOrEmpty()) {
+                        vm.addNote(sharedText)
+                        vm.openHome()
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val list = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (list != null) {
+                    uris.addAll(list)
+                }
+            }
+        }
+        if (uris.isNotEmpty()) {
+            vm.importSharedUris(uris)
+            vm.openHome()
+        }
     }
 
     private fun isBatteryExempt(): Boolean {

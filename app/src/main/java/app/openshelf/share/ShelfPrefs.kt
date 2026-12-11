@@ -13,6 +13,7 @@ import app.openshelf.core.json.asString
 import app.openshelf.core.model.ShareDefaults
 import app.openshelf.core.model.StoredMount
 import app.openshelf.core.model.StoredMountKind
+import app.openshelf.core.model.TunnelMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,15 +22,25 @@ class ShelfPrefs(context: Context) {
     private val prefs = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
     private val mountsState = MutableStateFlow(readMounts())
     private val usernameState = MutableStateFlow(readUsername())
-    private val passwordState = MutableStateFlow(prefs.getString(KEY_PASSWORD, "") ?: "")
+    private val passwordState = MutableStateFlow(readSecret(KEY_PASSWORD))
     private val portState = MutableStateFlow(prefs.getInt(KEY_PORT, ShareDefaults.PORT))
     private val listingState = MutableStateFlow(readListing())
+    private val readOnlyState = MutableStateFlow(prefs.getBoolean(KEY_READ_ONLY, false))
+    private val autoStopMinutesState = MutableStateFlow(prefs.getInt(KEY_AUTO_STOP_MINUTES, 0).coerceAtLeast(0))
+    private val tunnelModeState = MutableStateFlow(readTunnelMode())
+    private val tunnelTokenState = MutableStateFlow(readSecret(KEY_TUNNEL_TOKEN))
+    private val tunnelCustomUrlState = MutableStateFlow(prefs.getString(KEY_TUNNEL_CUSTOM_URL, "") ?: "")
 
     val mounts: StateFlow<List<StoredMount>> = mountsState.asStateFlow()
     val username: StateFlow<String> = usernameState.asStateFlow()
     val password: StateFlow<String> = passwordState.asStateFlow()
     val port: StateFlow<Int> = portState.asStateFlow()
     val listing: StateFlow<ListingOptions> = listingState.asStateFlow()
+    val readOnly: StateFlow<Boolean> = readOnlyState.asStateFlow()
+    val autoStopMinutes: StateFlow<Int> = autoStopMinutesState.asStateFlow()
+    val tunnelMode: StateFlow<TunnelMode> = tunnelModeState.asStateFlow()
+    val tunnelToken: StateFlow<String> = tunnelTokenState.asStateFlow()
+    val tunnelCustomUrl: StateFlow<String> = tunnelCustomUrlState.asStateFlow()
 
     fun currentMounts(): List<StoredMount> = mountsState.value
 
@@ -40,6 +51,16 @@ class ShelfPrefs(context: Context) {
     fun currentPort(): Int = portState.value
 
     fun currentListing(): ListingOptions = listingState.value
+
+    fun currentReadOnly(): Boolean = readOnlyState.value
+
+    fun currentAutoStopMinutes(): Int = autoStopMinutesState.value
+
+    fun currentTunnelMode(): TunnelMode = tunnelModeState.value
+
+    fun currentTunnelToken(): String = tunnelTokenState.value
+
+    fun currentTunnelCustomUrl(): String = tunnelCustomUrlState.value
 
     fun setListing(options: ListingOptions) {
         val stored = options.copy(query = "")
@@ -61,7 +82,7 @@ class ShelfPrefs(context: Context) {
     }
 
     fun setPassword(value: String) {
-        prefs.edit().putString(KEY_PASSWORD, value).apply()
+        prefs.edit().putString(KEY_PASSWORD, SecretVault.encrypt(value)).apply()
         passwordState.value = value
     }
 
@@ -69,6 +90,34 @@ class ShelfPrefs(context: Context) {
         val port = value.coerceIn(1, 65535)
         prefs.edit().putInt(KEY_PORT, port).apply()
         portState.value = port
+    }
+
+    fun setReadOnly(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_READ_ONLY, enabled).apply()
+        readOnlyState.value = enabled
+    }
+
+    fun setAutoStopMinutes(minutes: Int) {
+        val cleaned = minutes.coerceIn(0, 720)
+        prefs.edit().putInt(KEY_AUTO_STOP_MINUTES, cleaned).apply()
+        autoStopMinutesState.value = cleaned
+    }
+
+    fun setTunnelMode(mode: TunnelMode) {
+        prefs.edit().putString(KEY_TUNNEL_MODE, mode.name).apply()
+        tunnelModeState.value = mode
+    }
+
+    fun setTunnelToken(token: String) {
+        val cleaned = token.trim()
+        prefs.edit().putString(KEY_TUNNEL_TOKEN, SecretVault.encrypt(cleaned)).apply()
+        tunnelTokenState.value = cleaned
+    }
+
+    fun setTunnelCustomUrl(url: String) {
+        val cleaned = url.trim()
+        prefs.edit().putString(KEY_TUNNEL_CUSTOM_URL, cleaned).apply()
+        tunnelCustomUrlState.value = cleaned
     }
 
     fun setTunnelWanted(wanted: Boolean) {
@@ -91,6 +140,11 @@ class ShelfPrefs(context: Context) {
         writeMounts(next)
     }
 
+    fun addFirst(mount: StoredMount) {
+        val existing = currentMounts().filterNot { it.id == mount.id || it.location == mount.location }
+        writeMounts(listOf(mount) + existing)
+    }
+
     fun addIfAbsent(mount: StoredMount, samePlace: (String) -> Boolean): Boolean {
         val mounts = currentMounts()
         if (mounts.any { it.id == mount.id || samePlace(it.location) }) {
@@ -102,6 +156,26 @@ class ShelfPrefs(context: Context) {
 
     fun remove(id: String) {
         writeMounts(currentMounts().filterNot { it.id == id })
+    }
+
+    private fun readSecret(key: String): String {
+        val stored = prefs.getString(key, "") ?: ""
+        if (stored.isEmpty()) {
+            return ""
+        }
+        val plain = SecretVault.decrypt(stored)
+        if (!SecretVault.isEncrypted(stored) && plain.isNotEmpty()) {
+            val encrypted = SecretVault.encrypt(plain)
+            if (encrypted != stored) {
+                prefs.edit().putString(key, encrypted).apply()
+            }
+        }
+        return plain
+    }
+
+    private fun readTunnelMode(): TunnelMode = when (prefs.getString(KEY_TUNNEL_MODE, null)) {
+        TunnelMode.NAMED.name -> TunnelMode.NAMED
+        else -> TunnelMode.QUICK
     }
 
     private fun writeMounts(mounts: List<StoredMount>) {
@@ -188,7 +262,12 @@ class ShelfPrefs(context: Context) {
         const val KEY_USERNAME = "username"
         const val KEY_PASSWORD = "password"
         const val KEY_PORT = "port"
+        const val KEY_READ_ONLY = "read_only"
+        const val KEY_AUTO_STOP_MINUTES = "auto_stop_minutes"
         const val KEY_TUNNEL = "tunnel_wanted"
+        const val KEY_TUNNEL_MODE = "tunnel_mode"
+        const val KEY_TUNNEL_TOKEN = "tunnel_token"
+        const val KEY_TUNNEL_CUSTOM_URL = "tunnel_custom_url"
         const val KEY_TUNNEL_COOLDOWN_UNTIL = "tunnel_cooldown_until"
         const val KEY_TUNNEL_COOLDOWN_STRIKES = "tunnel_cooldown_strikes"
         const val KEY_SORT = "list_sort"

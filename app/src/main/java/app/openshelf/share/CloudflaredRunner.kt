@@ -21,11 +21,61 @@ class CloudflaredRunner(private val context: Context) {
         onUrl: (String) -> Unit,
         onExit: (Int) -> Unit,
     ) {
+        launchProcess(
+            args = CloudflaredCommand.arguments(originUrl, edgeIpVersion),
+            dnsServers = dnsServers,
+            edgeIpVersion = edgeIpVersion,
+            extraEnv = emptyMap(),
+            onLog = { line ->
+                onLog(line)
+                val url = TunnelLogParser.findUrl(line)
+                if (url != null) {
+                    onUrl(url)
+                }
+            },
+            onExit = onExit,
+        )
+    }
+
+    fun startNamed(
+        token: String,
+        dnsServers: List<String> = emptyList(),
+        edgeIpVersion: String = EdgeIp.AUTO,
+        onLog: (String) -> Unit,
+        onConnected: () -> Unit,
+        onExit: (Int) -> Unit,
+    ) {
+        require(token.isNotBlank()) { "Tunnel token missing" }
+        var signaled = false
+        launchProcess(
+            args = CloudflaredCommand.namedArguments(edgeIpVersion),
+            dnsServers = dnsServers,
+            edgeIpVersion = edgeIpVersion,
+            extraEnv = mapOf("TUNNEL_TOKEN" to token.trim()),
+            onLog = { line ->
+                onLog(line)
+                if (!signaled && TunnelLogParser.isNamedTunnelConnected(line)) {
+                    signaled = true
+                    onConnected()
+                }
+            },
+            onExit = onExit,
+        )
+    }
+
+    private fun launchProcess(
+        args: List<String>,
+        dnsServers: List<String>,
+        edgeIpVersion: String,
+        extraEnv: Map<String, String>,
+        onLog: (String) -> Unit,
+        onExit: (Int) -> Unit,
+    ) {
         val binary = binaryFile(context) ?: throw IOException("cloudflared missing")
         val home = File(context.filesDir, "cloudflared").apply { mkdirs() }
         val command = ArrayList<String>()
         command.add(binary.absolutePath)
-        command.addAll(CloudflaredCommand.arguments(originUrl, edgeIpVersion))
+        command.addAll(args)
         val started = ProcessBuilder(command)
             .directory(home)
             .redirectErrorStream(true)
@@ -37,6 +87,9 @@ class CloudflaredRunner(private val context: Context) {
                 env["OPENSHELF_EDGE_IP"] = edgeIpVersion
                 if (dnsServers.isNotEmpty()) {
                     env["OPENSHELF_DNS_SERVERS"] = dnsServers.joinToString(",")
+                }
+                for ((k, v) in extraEnv) {
+                    env[k] = v
                 }
             }
             .start()
@@ -51,13 +104,7 @@ class CloudflaredRunner(private val context: Context) {
         Thread {
             try {
                 started.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        onLog(line)
-                        val url = TunnelLogParser.findUrl(line)
-                        if (url != null) {
-                            onUrl(url)
-                        }
-                    }
+                    lines.forEach { line -> onLog(line) }
                 }
             } catch (error: IOException) {
                 onLog(error.message ?: "讀取隧道輸出失敗")
