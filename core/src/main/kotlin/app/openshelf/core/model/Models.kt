@@ -32,9 +32,16 @@ enum class DriverKind {
     ONEDRIVE,
 }
 
+enum class TunnelMode {
+    QUICK,
+    NAMED,
+}
+
 object ShareDefaults {
     const val PORT: Int = 28765
     const val MAX_UPLOAD_BYTES: Long = 2L * 1024L * 1024L * 1024L
     const val USERNAME: String = "quick"
     const val SESSION_COOKIE: String = "openshelf_session"
+    const val QUICK_SHARE_MOUNT_ID: String = "quickshare"
+    val AUTO_STOP_OPTIONS: List<Int> = listOf(0, 15, 30, 60)
 }

@@ -21,6 +21,7 @@ internal fun handleJsonApi(
     store: FileStore,
     port: Int,
     headOnly: Boolean,
+    readOnly: Boolean = false,
 ) {
     val action = request.path.removePrefix("/api/fs/").substringBefore('/')
     when (action) {
@@ -38,11 +39,20 @@ internal fun handleJsonApi(
             }
             reply.send(200, jsonOk(MiniJson.arr(items)), JSON, headOnly = headOnly)
         }
-        "list" -> list(reply, request, store, headOnly)
+        "list" -> list(reply, request, store, headOnly, readOnly)
         "get" -> get(reply, request, store, port, headOnly)
-        "put" -> put(reply, request, store)
-        "mkdir" -> mutate(reply, request, store, remove = false)
-        "remove" -> mutate(reply, request, store, remove = true)
+        "put" -> {
+            if (readOnly) throw StoreException(403, "伺服器目前為唯讀模式")
+            put(reply, request, store)
+        }
+        "mkdir" -> {
+            if (readOnly) throw StoreException(403, "伺服器目前為唯讀模式")
+            mutate(reply, request, store, remove = false)
+        }
+        "remove" -> {
+            if (readOnly) throw StoreException(403, "伺服器目前為唯讀模式")
+            mutate(reply, request, store, remove = true)
+        }
         else -> throw StoreException(404, "搵唔到")
     }
 }
@@ -57,7 +67,7 @@ internal fun jsonError(status: Int, message: String): ByteArray {
     ).toByteArray(Charsets.UTF_8)
 }
 
-private fun list(reply: HttpReply, request: HttpRequest, store: FileStore, headOnly: Boolean) {
+private fun list(reply: HttpReply, request: HttpRequest, store: FileStore, headOnly: Boolean, readOnly: Boolean) {
     if (request.method != "GET" && request.method != "HEAD" && request.method != "POST") {
         throw StoreException(405, "方法唔支援")
     }
@@ -74,7 +84,7 @@ private fun list(reply: HttpReply, request: HttpRequest, store: FileStore, headO
                     "type" to MiniJson.num(1),
                 )
             }
-            reply.send(200, jsonOk(listData(items)), JSON, headOnly = headOnly)
+            reply.send(200, jsonOk(listData(items, writable = !readOnly)), JSON, headOnly = headOnly)
         }
         is ApiPath.Node -> {
             val stat = store.stat(apiPath.mount, apiPath.relative) ?: throw StoreException(404, "搵唔到")
@@ -84,7 +94,7 @@ private fun list(reply: HttpReply, request: HttpRequest, store: FileStore, headO
             val items = store.list(apiPath.mount, apiPath.relative).map { entry ->
                 entryJson(apiPath.mount, apiPath.relative, entry)
             }
-            reply.send(200, jsonOk(listData(items)), JSON, headOnly = headOnly)
+            reply.send(200, jsonOk(listData(items, writable = !readOnly)), JSON, headOnly = headOnly)
         }
     }
 }
@@ -212,11 +222,11 @@ private fun entryJson(mount: String, parent: String, entry: FileEntry): JsonValu
     )
 }
 
-private fun listData(items: List<JsonValue>): JsonValue {
+private fun listData(items: List<JsonValue>, writable: Boolean = true): JsonValue {
     return MiniJson.obj(
         "content" to MiniJson.arr(items),
         "total" to MiniJson.num(items.size.toLong()),
-        "write" to MiniJson.bool(true),
+        "write" to MiniJson.bool(writable),
         "provider" to MiniJson.str("local"),
     )
 }

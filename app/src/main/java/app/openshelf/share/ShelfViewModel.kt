@@ -20,9 +20,12 @@ import app.openshelf.core.model.FileEntry
 import app.openshelf.core.model.ShareDefaults
 import app.openshelf.core.model.StoredMount
 import app.openshelf.core.model.StoredMountKind
+import app.openshelf.core.model.TunnelMode
 import app.openshelf.core.mpc.MpcImport
 import app.openshelf.core.mpc.MpcPlanRow
 import app.openshelf.core.mpc.MpcRowStatus
+import app.openshelf.core.store.Paths
+import android.provider.OpenableColumns
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +36,7 @@ import kotlinx.coroutines.withContext
 
 sealed interface ShelfScreen {
     data object Home : ShelfScreen
+    data object Settings : ShelfScreen
     data object About : ShelfScreen
     data class Browser(val mountId: String?, val relative: String) : ShelfScreen
 }
@@ -69,7 +73,17 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
     val username = prefs.username
     val password = prefs.password
     val port = prefs.port
+    val readOnly = prefs.readOnly
+    val autoStopMinutes = prefs.autoStopMinutes
+    val tunnelMode = prefs.tunnelMode
+    val tunnelToken = prefs.tunnelToken
+    val tunnelCustomUrl = prefs.tunnelCustomUrl
     val share = ShareHub.state
+    val notes = ShareHub.notes
+    val activity = ShareHub.activity
+
+    private val quickShareCountState = MutableStateFlow(0)
+    val quickShareCount: StateFlow<Int> = quickShareCountState.asStateFlow()
 
     private val screenState = MutableStateFlow<ShelfScreen>(ShelfScreen.Home)
     val screen: StateFlow<ShelfScreen> = screenState.asStateFlow()
@@ -118,6 +132,15 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         checkForUpdates()
+        refreshQuickShareCount()
+        viewModelScope.launch {
+            ShareHub.activity.collect { events ->
+                val latest = events.firstOrNull() ?: return@collect
+                if (latest.method == "POST" || latest.method == "PUT" || latest.method == "DELETE") {
+                    refreshQuickShareCount()
+                }
+            }
+        }
     }
 
     fun checkForUpdates() {
@@ -128,6 +151,16 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun openHome() {
+        clearSelection()
+        screenState.value = ShelfScreen.Home
+        refreshQuickShareCount()
+    }
+
+    fun openSettings() {
+        clearSelection()
+        screenState.value = ShelfScreen.Settings
+    }
 
     fun setUsername(value: String) {
         prefs.setUsername(value)
@@ -150,6 +183,50 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
     fun setPort(text: String) {
         val value = text.toIntOrNull() ?: return
         prefs.setPort(value)
+    }
+
+    fun setReadOnly(enabled: Boolean) {
+        prefs.setReadOnly(enabled)
+    }
+
+    fun setAutoStopMinutes(minutes: Int) {
+        prefs.setAutoStopMinutes(minutes)
+        ShareHub.resetIdleTimer()
+    }
+
+    fun setTunnelMode(mode: TunnelMode) {
+        prefs.setTunnelMode(mode)
+    }
+
+    fun setTunnelToken(token: String) {
+        prefs.setTunnelToken(token)
+    }
+
+    fun setTunnelCustomUrl(url: String) {
+        prefs.setTunnelCustomUrl(url)
+    }
+
+    fun revokeAllSessions() {
+        ShareHub.invalidateSessions()
+        messageState.value = getApplication<Application>().getString(R.string.sessions_revoked)
+    }
+
+    fun addNote(text: String) {
+        if (ShareHub.addNote(text, from = "手機") != null) {
+            messageState.value = getApplication<Application>().getString(R.string.notes_added)
+        }
+    }
+
+    fun deleteNote(id: String) {
+        ShareHub.deleteNote(id)
+    }
+
+    fun clearNotes() {
+        ShareHub.clearNotes()
+    }
+
+    fun clearActivity() {
+        ShareHub.clearActivity()
     }
 
     fun generatePassword() {
@@ -287,6 +364,8 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
     fun stopSharing() = command(ShareService.ACTION_STOP)
 
     fun startTunnel() = command(ShareService.ACTION_START_TUNNEL)
+
+    fun retryTunnelNow() = command(ShareService.ACTION_RETRY_TUNNEL_NOW)
 
     fun stopTunnel() = command(ShareService.ACTION_STOP_TUNNEL)
 
@@ -518,7 +597,8 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
         }
         when (val current = screenState.value) {
             ShelfScreen.Home -> Unit
-            ShelfScreen.About -> screenState.value = ShelfScreen.Home
+            ShelfScreen.Settings -> screenState.value = ShelfScreen.Home
+            ShelfScreen.About -> screenState.value = ShelfScreen.Settings
             is ShelfScreen.Browser -> {
                 if (current.relative.isNotEmpty()) {
                     val parent = if (current.relative.contains('/')) {
@@ -538,6 +618,157 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    private fun quickShareDir(): File {
+        val app = getApplication<Application>()
+        val base = app.getExternalFilesDir(null) ?: app.filesDir
+        return File(base, "quick_share").apply { mkdirs() }
+    }
+
+    private fun ensureQuickShareMount(): StoredMount {
+        val dir = quickShareDir()
+        val label = getApplication<Application>().getString(R.string.quick_share_mount_name)
+        val existing = prefs.currentMounts().firstOrNull { it.id == ShareDefaults.QUICK_SHARE_MOUNT_ID }
+        if (existing != null) {
+            return existing
+        }
+        val mount = StoredMount(
+            id = ShareDefaults.QUICK_SHARE_MOUNT_ID,
+            displayName = label,
+            location = dir.absolutePath,
+            kind = StoredMountKind.APP_DIRECTORY,
+        )
+        prefs.addFirst(mount)
+        return mount
+    }
+
+    fun refreshQuickShareCount() {
+        viewModelScope.launch {
+            val count = withContext(Dispatchers.IO) {
+                quickShareDir().listFiles()?.count { it.isFile } ?: 0
+            }
+            quickShareCountState.value = count
+        }
+    }
+
+    fun openQuickShareBasket() {
+        ensureQuickShareMount()
+        openMount(ShareDefaults.QUICK_SHARE_MOUNT_ID)
+    }
+
+    fun importSharedUris(uris: List<Uri>) {
+        if (uris.isEmpty()) {
+            return
+        }
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val copied = withContext(Dispatchers.IO) {
+                ensureQuickShareMount()
+                val dir = quickShareDir()
+                var count = 0
+                for (uri in uris) {
+                    val rawName = queryDisplayName(app, uri) ?: "shared-${System.currentTimeMillis()}-${count + 1}"
+                    val safeName = Paths.safeFileName(rawName) ?: "shared-${System.currentTimeMillis()}-${count + 1}"
+                    val target = uniqueFile(dir, safeName)
+                    try {
+                        app.contentResolver.openInputStream(uri)?.use { input ->
+                            target.outputStream().use { out -> input.copyTo(out) }
+                            count += 1
+                        }
+                    } catch (_: Exception) {
+                        target.delete()
+                    }
+                }
+                count
+            }
+            refreshQuickShareCount()
+            if (copied > 0) {
+                messageState.value = app.getString(R.string.quick_share_added, copied)
+                if (screenState.value is ShelfScreen.Browser) {
+                    refreshBrowser()
+                }
+            }
+        }
+    }
+
+    fun clearQuickShareBasket() {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                quickShareDir().listFiles()?.forEach { it.deleteRecursively() }
+            }
+            refreshQuickShareCount()
+            messageState.value = app.getString(R.string.quick_share_cleared)
+            if (screenState.value is ShelfScreen.Browser) {
+                refreshBrowser()
+            }
+        }
+    }
+
+    fun renameEntry(row: BrowserRow.EntryRow, newName: String) {
+        val location = screenState.value as? ShelfScreen.Browser ?: return
+        val mountId = location.mountId ?: return
+        val cleaned = Paths.safeFileName(newName) ?: run {
+            messageState.value = getApplication<Application>().getString(R.string.rename_failed)
+            return
+        }
+        if (cleaned == row.entry.name) {
+            return
+        }
+        val from = if (location.relative.isEmpty()) row.entry.name else "${location.relative}/${row.entry.name}"
+        val to = if (location.relative.isEmpty()) cleaned else "${location.relative}/$cleaned"
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val ok = try {
+                withContext(Dispatchers.IO) {
+                    AndroidFileStore(app) { prefs.currentMounts() }.move(mountId, from, to, overwrite = false)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+            messageState.value = app.getString(if (ok) R.string.rename_done else R.string.rename_failed)
+            refreshBrowser()
+        }
+    }
+
+    private fun queryDisplayName(app: Application, uri: Uri): String? {
+        val raw = try {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        } ?: uri.lastPathSegment?.substringAfterLast('/')
+        val base = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (base.contains('.')) {
+            return base
+        }
+        val mime = try {
+            app.contentResolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
+        val ext = mime?.let { android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+            ?.trim()?.takeIf { it.isNotEmpty() }
+        return if (ext != null) "$base.$ext" else base
+    }
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) {
+            return candidate
+        }
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var i = 2
+        while (candidate.exists() && i < 1000) {
+            candidate = File(dir, "$stem ($i)$ext")
+            i += 1
+        }
+        return candidate
     }
 
     fun refreshBrowser() {

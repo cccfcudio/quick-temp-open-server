@@ -1,6 +1,7 @@
 package app.openshelf.ui
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,10 +14,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,19 +37,22 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.openshelf.R
-import app.openshelf.core.driver.DriverCatalog
-import app.openshelf.core.model.DriverKind
+import app.openshelf.core.http.ActivityEvent
+import app.openshelf.core.http.NoteItem
 import app.openshelf.core.model.ShareDefaults
 import app.openshelf.core.model.StoredMount
 import app.openshelf.core.model.StoredMountKind
+import app.openshelf.core.model.TunnelMode
+import app.openshelf.core.text.TextFormat
 import app.openshelf.share.DownloadPhase
-import app.openshelf.share.ServerPhase
 import app.openshelf.share.GitHubProject
+import app.openshelf.share.ServerPhase
 import app.openshelf.share.ShareUiState
-import app.openshelf.share.UpdateStatus
 import app.openshelf.share.TunnelPhase
+import app.openshelf.share.UpdateStatus
 import app.openshelf.share.ZipPhase
 
 @Composable
@@ -54,14 +61,24 @@ fun HomeScreen(
     username: String,
     password: String,
     port: Int,
+    readOnly: Boolean,
+    tunnelMode: TunnelMode,
+    tunnelToken: String,
+    tunnelCustomUrl: String,
     share: ShareUiState,
     zip: ZipPhase,
     download: DownloadPhase,
-    batteryExempt: Boolean,
-    onUsername: (String) -> Unit,
-    onPassword: (String) -> Unit,
-    onGeneratePassword: () -> Unit,
-    onPort: (String) -> Unit,
+    quickShareCount: Int,
+    notes: List<NoteItem>,
+    onTunnelMode: (TunnelMode) -> Unit,
+    onTunnelToken: (String) -> Unit,
+    onTunnelCustomUrl: (String) -> Unit,
+    onPickQuickShare: () -> Unit,
+    onOpenQuickShare: () -> Unit,
+    onClearQuickShare: () -> Unit,
+    onAddNote: (String) -> Unit,
+    onDeleteNote: (String) -> Unit,
+    onClearNotes: () -> Unit,
     onPick: (String?) -> Unit,
     onImportMpc: () -> Unit,
     onAppShare: () -> Unit,
@@ -70,34 +87,132 @@ fun HomeScreen(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onStartTunnel: () -> Unit,
+    onRetryTunnelNow: () -> Unit,
     onStopTunnel: () -> Unit,
     onRefreshLan: () -> Unit,
-    onBrowse: () -> Unit,
-    onAbout: () -> Unit,
-    onBattery: () -> Unit,
-    onCopy: (String) -> Unit,
+    onCopy: (String, Boolean) -> Unit,
     loginLink: (String) -> String,
-    updateStatus: UpdateStatus,
-    onCheckUpdates: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineMedium)
-        Text(stringResource(R.string.tagline), style = MaterialTheme.typography.bodyMedium)
-        OutlinedButton(onClick = onBrowse, modifier = Modifier.fillMaxWidth()) {
-            Text(stringResource(R.string.browse))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineSmall)
+            if (readOnly) {
+                Text(
+                    stringResource(R.string.read_only_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
         }
         TransferProgressBanners(zip = zip, download = download)
+        TunnelCard(
+            share = share,
+            port = port,
+            password = password,
+            tunnelMode = tunnelMode,
+            tunnelToken = tunnelToken,
+            tunnelCustomUrl = tunnelCustomUrl,
+            onTunnelMode = onTunnelMode,
+            onTunnelToken = onTunnelToken,
+            onTunnelCustomUrl = onTunnelCustomUrl,
+            onStart = onStartTunnel,
+            onRetryNow = onRetryTunnelNow,
+            onStop = onStopTunnel,
+            onCopy = onCopy,
+            loginLink = loginLink,
+        )
+        ShareCard(
+            share = share,
+            onStart = onStart,
+            onStop = onStop,
+            onRefreshLan = onRefreshLan,
+            onCopy = onCopy,
+            username = username,
+            password = password,
+            loginLink = loginLink,
+        )
+        QuickShareCard(
+            count = quickShareCount,
+            onPick = onPickQuickShare,
+            onOpen = onOpenQuickShare,
+            onClear = onClearQuickShare,
+        )
+        NotesCard(
+            notes = notes,
+            onAdd = onAddNote,
+            onCopy = { onCopy(it, false) },
+            onDelete = onDeleteNote,
+            onClear = onClearNotes,
+        )
         MountCard(mounts, onPick, onImportMpc, onAppShare, onRemove, onZipMount)
-        AuthCard(username, password, onUsername, onPassword, onGeneratePassword, onCopy)
-        TunnelCard(share, password, onStartTunnel, onStopTunnel, onCopy, loginLink)
-        ShareCard(share, port, onPort, onStart, onStop, onRefreshLan, onCopy, username, password, loginLink)
-        DriverCard()
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    username: String,
+    password: String,
+    port: Int,
+    readOnly: Boolean,
+    autoStopMinutes: Int,
+    share: ShareUiState,
+    activity: List<ActivityEvent>,
+    batteryExempt: Boolean,
+    updateStatus: UpdateStatus,
+    onUsername: (String) -> Unit,
+    onPassword: (String) -> Unit,
+    onGeneratePassword: () -> Unit,
+    onRevokeSessions: () -> Unit,
+    onPort: (String) -> Unit,
+    onReadOnly: (Boolean) -> Unit,
+    onAutoStopMinutes: (Int) -> Unit,
+    onClearActivity: () -> Unit,
+    onBattery: () -> Unit,
+    onCopy: (String, Boolean) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onAbout: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(stringResource(R.string.tab_settings), style = MaterialTheme.typography.headlineSmall)
+        AuthCard(
+            username = username,
+            password = password,
+            onUsername = onUsername,
+            onPassword = onPassword,
+            onGenerate = onGeneratePassword,
+            onCopy = onCopy,
+            onRevokeSessions = onRevokeSessions,
+        )
+        SecurityAndServerCard(
+            port = port,
+            runningPort = share.port,
+            running = share.phase == ServerPhase.RUNNING,
+            readOnly = readOnly,
+            autoStopMinutes = autoStopMinutes,
+            onPort = onPort,
+            onReadOnly = onReadOnly,
+            onAutoStopMinutes = onAutoStopMinutes,
+        )
+        ActivityCard(
+            events = activity,
+            onClear = onClearActivity,
+        )
         KeepAliveCard(
             running = share.phase == ServerPhase.RUNNING,
             batteryExempt = batteryExempt,
@@ -105,6 +220,235 @@ fun HomeScreen(
         )
         UpdateCard(updateStatus, onCheckUpdates)
         TextButton(onClick = onAbout) { Text(stringResource(R.string.about)) }
+    }
+}
+
+@Composable
+private fun QuickShareCard(
+    count: Int,
+    onPick: () -> Unit,
+    onOpen: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.quick_share_title), style = MaterialTheme.typography.titleMedium)
+            Text(
+                if (count > 0) {
+                    stringResource(R.string.quick_share_count, count)
+                } else {
+                    stringResource(R.string.quick_share_empty)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
+            )
+            Button(onClick = onPick, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.quick_share_add))
+            }
+            if (count > 0) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onOpen, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.quick_share_open))
+                    }
+                    OutlinedButton(onClick = onClear, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.quick_share_clear))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NotesCard(
+    notes: List<NoteItem>,
+    onAdd: (String) -> Unit,
+    onCopy: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onClear: () -> Unit,
+) {
+    var draft by remember { mutableStateOf("") }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(stringResource(R.string.notes_title), style = MaterialTheme.typography.titleMedium)
+                if (notes.isNotEmpty()) {
+                    TextButton(onClick = onClear) { Text(stringResource(R.string.notes_clear)) }
+                }
+            }
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text(stringResource(R.string.notes_placeholder)) },
+                maxLines = 4,
+            )
+            Button(
+                onClick = {
+                    val trimmed = draft.trim()
+                    if (trimmed.isNotEmpty()) {
+                        onAdd(trimmed)
+                        draft = ""
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(stringResource(R.string.notes_send))
+            }
+            if (notes.isEmpty()) {
+                Text(
+                    stringResource(R.string.notes_empty),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                )
+            } else {
+                for (note in notes.take(8)) {
+                    HorizontalDivider()
+                    Text(note.text, style = MaterialTheme.typography.bodyMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            "${note.from} · ${TextFormat.clock(note.createdEpochMs)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                        )
+                        Row {
+                            TextButton(onClick = { onCopy(note.text) }) {
+                                Text(stringResource(R.string.copy))
+                            }
+                            TextButton(onClick = { onDelete(note.id) }) {
+                                Text(stringResource(R.string.delete_selected))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecurityAndServerCard(
+    port: Int,
+    runningPort: Int,
+    running: Boolean,
+    readOnly: Boolean,
+    autoStopMinutes: Int,
+    onPort: (String) -> Unit,
+    onReadOnly: (Boolean) -> Unit,
+    onAutoStopMinutes: (Int) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(stringResource(R.string.read_only_title), style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        stringResource(R.string.read_only_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+                    )
+                }
+                Switch(checked = readOnly, onCheckedChange = onReadOnly)
+            }
+            HorizontalDivider()
+            Text(stringResource(R.string.auto_stop_title), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.auto_stop_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (mins in ShareDefaults.AUTO_STOP_OPTIONS) {
+                    val label = if (mins == 0) {
+                        stringResource(R.string.auto_stop_off)
+                    } else {
+                        stringResource(R.string.auto_stop_minutes, mins)
+                    }
+                    FilterChip(
+                        selected = autoStopMinutes == mins,
+                        onClick = { onAutoStopMinutes(mins) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            HorizontalDivider()
+            OutlinedTextField(
+                value = port.toString(),
+                onValueChange = onPort,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.port)) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                supportingText = {
+                    if (running && port != runningPort) {
+                        Text(stringResource(R.string.port_applied_next_start))
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActivityCard(
+    events: List<ActivityEvent>,
+    onClear: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(stringResource(R.string.activity_title), style = MaterialTheme.typography.titleMedium)
+                if (events.isNotEmpty()) {
+                    TextButton(onClick = onClear) { Text(stringResource(R.string.activity_clear)) }
+                }
+            }
+            if (events.isEmpty()) {
+                Text(
+                    stringResource(R.string.activity_empty),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                )
+            } else {
+                for (ev in events.take(20)) {
+                    val line = buildString {
+                        append(TextFormat.clock(ev.epochMs))
+                        append(" · ").append(ev.clientIp)
+                        append(" · ").append(ev.method).append(' ').append(ev.path)
+                        append(" [").append(ev.status).append(']')
+                        if (ev.note.isNotEmpty()) {
+                            append(" ").append(ev.note)
+                        }
+                    }
+                    Text(
+                        line,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (ev.status >= 400) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -253,16 +597,15 @@ private fun MountCard(
 @Composable
 private fun ShareCard(
     share: ShareUiState,
-    port: Int,
-    onPort: (String) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onRefreshLan: () -> Unit,
-    onCopy: (String) -> Unit,
+    onCopy: (String, Boolean) -> Unit,
     username: String,
     password: String,
     loginLink: (String) -> String,
 ) {
+    var showLanQr by remember { mutableStateOf(false) }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(R.string.section_share), style = MaterialTheme.typography.titleMedium)
@@ -277,22 +620,9 @@ private fun ShareCard(
             if (share.error != null) {
                 Text(share.error, color = MaterialTheme.colorScheme.error)
             }
-            OutlinedTextField(
-                value = port.toString(),
-                onValueChange = onPort,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text(stringResource(R.string.port)) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                singleLine = true,
-                supportingText = {
-                    if (running && port != share.port) {
-                        Text(stringResource(R.string.port_applied_next_start))
-                    }
-                },
-            )
             Button(
                 onClick = if (running) onStop else onStart,
-                modifier = Modifier.fillMaxWidth().height(52.dp),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
             ) {
                 Text(if (running) stringResource(R.string.stop_share) else stringResource(R.string.start_share))
             }
@@ -302,12 +632,26 @@ private fun ShareCard(
                 }
                 for (host in share.lanHosts) {
                     val url = "http://$host:${share.port}/"
-                    CopyLine(stringResource(R.string.lan_address), url, onCopy)
-                    CopyLine(stringResource(R.string.webdav_address), "http://$host:${share.port}/dav/", onCopy)
-                    if (password.isNotEmpty()) {
-                        TextButton(onClick = { onCopy(loginLink(url)) }) {
-                            Text(stringResource(R.string.copy_with_password))
+                    CopyLine(stringResource(R.string.lan_address), url) { onCopy(it, false) }
+                    CopyLine(stringResource(R.string.webdav_address), "http://$host:${share.port}/dav/") { onCopy(it, false) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { showLanQr = !showLanQr }) {
+                            Text(if (showLanQr) stringResource(R.string.hide_qr) else stringResource(R.string.show_qr))
                         }
+                        if (password.isNotEmpty()) {
+                            TextButton(onClick = { onCopy(loginLink(url), true) }) {
+                                Text(stringResource(R.string.copy_with_password))
+                            }
+                        }
+                    }
+                    if (showLanQr) {
+                        val bitmap = remember(url) { qrBitmap(url) }
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = stringResource(R.string.lan_qr_description),
+                            modifier = Modifier.size(160.dp).align(Alignment.CenterHorizontally),
+                            contentScale = ContentScale.Fit,
+                        )
                     }
                 }
                 TextButton(onClick = onRefreshLan) { Text(stringResource(R.string.refresh_lan)) }
@@ -327,7 +671,8 @@ private fun AuthCard(
     onUsername: (String) -> Unit,
     onPassword: (String) -> Unit,
     onGenerate: () -> Unit,
-    onCopy: (String) -> Unit,
+    onCopy: (String, Boolean) -> Unit,
+    onRevokeSessions: () -> Unit,
 ) {
     var visible by remember { mutableStateOf(false) }
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -362,14 +707,23 @@ private fun AuthCard(
                     Text(stringResource(R.string.generate_password))
                 }
                 OutlinedButton(
-                    onClick = { if (password.isNotEmpty()) onCopy(password) },
+                    onClick = { if (password.isNotEmpty()) onCopy(password, true) },
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(stringResource(R.string.copy))
                 }
             }
-            TextButton(onClick = { visible = !visible }) {
-                Text(if (visible) stringResource(R.string.hide_password) else stringResource(R.string.show_password))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = { visible = !visible }) {
+                    Text(if (visible) stringResource(R.string.hide_password) else stringResource(R.string.show_password))
+                }
+                TextButton(onClick = onRevokeSessions) {
+                    Text(stringResource(R.string.revoke_sessions))
+                }
             }
         }
     }
@@ -378,21 +732,82 @@ private fun AuthCard(
 @Composable
 private fun TunnelCard(
     share: ShareUiState,
+    port: Int,
     password: String,
+    tunnelMode: TunnelMode,
+    tunnelToken: String,
+    tunnelCustomUrl: String,
+    onTunnelMode: (TunnelMode) -> Unit,
+    onTunnelToken: (String) -> Unit,
+    onTunnelCustomUrl: (String) -> Unit,
     onStart: () -> Unit,
+    onRetryNow: () -> Unit,
     onStop: () -> Unit,
-    onCopy: (String) -> Unit,
+    onCopy: (String, Boolean) -> Unit,
     loginLink: (String) -> String,
 ) {
+    var showToken by remember { mutableStateOf(false) }
+    val busy = share.tunnelPhase is TunnelPhase.Starting ||
+        share.tunnelPhase is TunnelPhase.Confirming ||
+        share.tunnelPhase is TunnelPhase.Up ||
+        share.tunnelPhase is TunnelPhase.Unreachable
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(R.string.section_tunnel), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.tunnel_body))
-            Text(
-                stringResource(R.string.quick_tunnel_warning),
-                color = MaterialTheme.colorScheme.secondary,
-                style = MaterialTheme.typography.bodySmall,
-            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = tunnelMode == TunnelMode.QUICK,
+                    onClick = { if (!busy) onTunnelMode(TunnelMode.QUICK) },
+                    label = { Text(stringResource(R.string.tunnel_mode_quick)) },
+                )
+                FilterChip(
+                    selected = tunnelMode == TunnelMode.NAMED,
+                    onClick = { if (!busy) onTunnelMode(TunnelMode.NAMED) },
+                    label = { Text(stringResource(R.string.tunnel_mode_named)) },
+                )
+            }
+            if (tunnelMode == TunnelMode.NAMED) {
+                Text(
+                    stringResource(R.string.tunnel_token_hint, port),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
+                )
+                OutlinedTextField(
+                    value = tunnelToken,
+                    onValueChange = onTunnelToken,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                    label = { Text(stringResource(R.string.tunnel_token_label)) },
+                    singleLine = true,
+                    visualTransformation = if (showToken) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                )
+                OutlinedTextField(
+                    value = tunnelCustomUrl,
+                    onValueChange = onTunnelCustomUrl,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                    label = { Text(stringResource(R.string.tunnel_custom_url_label)) },
+                    placeholder = { Text(stringResource(R.string.tunnel_custom_url_placeholder)) },
+                    singleLine = true,
+                )
+                TextButton(onClick = { showToken = !showToken }) {
+                    Text(if (showToken) stringResource(R.string.hide_password) else stringResource(R.string.show_password))
+                }
+            } else {
+                Text(stringResource(R.string.tunnel_body), style = MaterialTheme.typography.bodySmall)
+                Text(
+                    stringResource(R.string.quick_tunnel_warning),
+                    color = MaterialTheme.colorScheme.secondary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             when (val phase = share.tunnelPhase) {
                 TunnelPhase.Idle -> Text(stringResource(R.string.tunnel_idle))
                 TunnelPhase.Starting -> {
@@ -403,7 +818,7 @@ private fun TunnelCard(
                     Text(stringResource(R.string.tunnel_confirming))
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
-                TunnelPhase.Up -> Text(stringResource(R.string.tunnel_up))
+                TunnelPhase.Up -> Text(stringResource(R.string.tunnel_up), color = MaterialTheme.colorScheme.primary)
                 is TunnelPhase.Unreachable -> {
                     Text(
                         stringResource(R.string.tunnel_unreachable),
@@ -422,21 +837,31 @@ private fun TunnelCard(
                 )
                 is TunnelPhase.Failed -> Text(phase.message, color = MaterialTheme.colorScheme.error)
             }
-            val busy = share.tunnelPhase is TunnelPhase.Starting ||
-                share.tunnelPhase is TunnelPhase.Confirming ||
-                share.tunnelPhase is TunnelPhase.Up ||
-                share.tunnelPhase is TunnelPhase.Unreachable
             Button(
                 onClick = if (busy) onStop else onStart,
-                modifier = Modifier.fillMaxWidth().height(52.dp),
+                modifier = Modifier.fillMaxWidth().height(50.dp),
             ) {
-                Text(if (busy) stringResource(R.string.stop_tunnel) else stringResource(R.string.start_tunnel))
+                Text(
+                    when {
+                        busy -> stringResource(R.string.stop_tunnel)
+                        tunnelMode == TunnelMode.NAMED -> stringResource(R.string.start_named_tunnel)
+                        else -> stringResource(R.string.start_tunnel)
+                    },
+                )
+            }
+            if (!busy && share.rateLimited && tunnelMode == TunnelMode.QUICK) {
+                OutlinedButton(
+                    onClick = onRetryNow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.tunnel_retry_now))
+                }
             }
             val url = share.publicUrl
             if (url != null) {
-                CopyLine(stringResource(R.string.public_url), url, onCopy)
+                CopyLine(stringResource(R.string.public_url), url) { onCopy(it, false) }
                 if (password.isNotEmpty()) {
-                    TextButton(onClick = { onCopy(loginLink(url)) }) {
+                    TextButton(onClick = { onCopy(loginLink(url), true) }) {
                         Text(stringResource(R.string.copy_with_password))
                     }
                 }
@@ -464,26 +889,6 @@ private fun TunnelCard(
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DriverCard() {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(stringResource(R.string.section_drivers), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.driver_todo), style = MaterialTheme.typography.bodySmall)
-            for (driver in DriverCatalog.upcoming) {
-                val label = when (driver.kind) {
-                    DriverKind.S3 -> stringResource(R.string.driver_s3)
-                    DriverKind.WEBDAV_REMOTE -> stringResource(R.string.driver_webdav)
-                    DriverKind.ALIYUN_DRIVE -> stringResource(R.string.driver_aliyun)
-                    DriverKind.ONEDRIVE -> stringResource(R.string.driver_onedrive)
-                    DriverKind.LOCAL_FOLDER -> stringResource(R.string.driver_local)
-                }
-                Text("· $label")
             }
         }
     }

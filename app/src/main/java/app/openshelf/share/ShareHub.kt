@@ -8,10 +8,15 @@ import android.os.PowerManager
 import app.openshelf.OpenShelfApp
 import app.openshelf.R
 import app.openshelf.core.auth.PasswordGenerator
+import app.openshelf.core.http.ActivityEvent
+import app.openshelf.core.http.ActivityLog
+import app.openshelf.core.http.NoteItem
+import app.openshelf.core.http.NoteStore
 import app.openshelf.core.http.ShareHttpServer
+import app.openshelf.core.model.TunnelMode
+import app.openshelf.core.tunnel.EdgeIp
 import app.openshelf.core.tunnel.FailureEffect
 import app.openshelf.core.tunnel.HealthVerdict
-import app.openshelf.core.tunnel.EdgeIp
 import app.openshelf.core.tunnel.PublicHealthProbe
 import app.openshelf.core.tunnel.TunnelHealth
 import app.openshelf.core.tunnel.TunnelHealthTracker
@@ -19,6 +24,7 @@ import app.openshelf.core.tunnel.TunnelRateLimit
 import app.openshelf.core.tunnel.TunnelRunPhase
 import app.openshelf.core.tunnel.TunnelSession
 import app.openshelf.core.tunnel.TunnelTiming
+import app.openshelf.core.tunnel.TunnelUrl
 import java.io.IOException
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,6 +54,7 @@ data class ShareUiState(
     val tunnelPhase: TunnelPhase = TunnelPhase.Idle,
     val publicUrl: String? = null,
     val tunnelLog: String = "",
+    val rateLimited: Boolean = false,
 )
 
 object ShareHub {
@@ -55,6 +62,14 @@ object ShareHub {
     private lateinit var prefs: ShelfPrefs
     private val main = Handler(Looper.getMainLooper())
     private val stateFlow = MutableStateFlow(ShareUiState())
+    private val notesFlow = MutableStateFlow<List<NoteItem>>(emptyList())
+    private val activityFlow = MutableStateFlow<List<ActivityEvent>>(emptyList())
+    private val noteStore = NoteStore().apply {
+        setListener { list -> notesFlow.value = list }
+    }
+    private val activityLog = ActivityLog().apply {
+        setListener { list -> activityFlow.value = list }
+    }
     private var server: ShareHttpServer? = null
     private var runner: CloudflaredRunner? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -63,12 +78,15 @@ object ShareHub {
     private val session = TunnelSession(maxAutoRestarts = MAX_AUTO_RESTARTS)
     private val healthTracker = TunnelHealthTracker(MAX_CONSECUTIVE_FAILURES)
     private var probeSerial: Int = 0
+    private var idleSerial: Int = 0
     private var edgeIpVersion: String = EdgeIp.AUTO
     private val healthExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "openshelf-tunnel-health").apply { isDaemon = true }
     }
 
     val state: StateFlow<ShareUiState> = stateFlow.asStateFlow()
+    val notes: StateFlow<List<NoteItem>> = notesFlow.asStateFlow()
+    val activity: StateFlow<List<ActivityEvent>> = activityFlow.asStateFlow()
 
     fun attach(application: OpenShelfApp) {
         app = application.applicationContext
@@ -80,9 +98,23 @@ object ShareHub {
         listener = callback
     }
 
+    fun addNote(text: String, from: String = "手機"): NoteItem? = noteStore.add(text, from)
+
+    fun deleteNote(id: String): Boolean = noteStore.delete(id)
+
+    fun clearNotes() = noteStore.clear()
+
+    fun clearActivity() = activityLog.clear()
+
     fun invalidateSessions() {
         synchronized(this) {
             server?.invalidateSessions()
+        }
+    }
+
+    fun resetIdleTimer() {
+        synchronized(this) {
+            server?.touchActivity()
         }
     }
 
@@ -97,12 +129,66 @@ object ShareHub {
         }
     }
 
+    /** Called when active network changes (e.g. Wi-Fi <-> 4G/5G): clear stale IP 429 cooldown and refresh LAN hosts. */
+    fun onNetworkChanged() {
+        synchronized(this) {
+            session.clearRateLimit()
+            prefs.setTunnelCooldown(0L, 0)
+            val current = stateFlow.value
+            val updated = current.copy(
+                lanHosts = if (server != null) NetInfo.lanHosts() else current.lanHosts,
+                rateLimited = false,
+            )
+            if (updated != current) {
+                publish(updated)
+            }
+        }
+    }
+
+    fun clearTunnelRateLimit() {
+        synchronized(this) {
+            session.clearRateLimit()
+            prefs.setTunnelCooldown(0L, 0)
+            if (stateFlow.value.rateLimited) {
+                publish(stateFlow.value.copy(rateLimited = false))
+            }
+        }
+    }
+
+    fun retryTunnelNow() {
+        clearTunnelRateLimit()
+        startTunnelInternal(isAutoRestart = false)
+    }
+
     fun startTunnel() {
         startTunnelInternal(isAutoRestart = false)
     }
 
+    private data class TunnelLaunchInfo(
+        val origin: String,
+        val generation: Int,
+        val previousRunner: CloudflaredRunner?,
+        val named: Boolean,
+        val token: String,
+        val customUrl: String?,
+    )
+
     private fun startTunnelInternal(isAutoRestart: Boolean) {
         val launchInfo = synchronized(this) {
+            val mode = prefs.currentTunnelMode()
+            val isNamed = mode == TunnelMode.NAMED
+            val token = if (isNamed) prefs.currentTunnelToken().trim() else ""
+            val customUrl = if (isNamed) TunnelUrl.normalizeCustomUrl(prefs.currentTunnelCustomUrl()) else null
+            if (isNamed && token.isEmpty()) {
+                prefs.setTunnelWanted(false)
+                publish(
+                    stateFlow.value.copy(
+                        tunnelPhase = TunnelPhase.Failed(app.getString(R.string.tunnel_token_missing)),
+                        publicUrl = null,
+                    ),
+                )
+                return
+            }
             if (prefs.currentPassword().isEmpty()) {
                 prefs.setPassword(PasswordGenerator.generate())
             }
@@ -110,11 +196,13 @@ object ShareHub {
             if (failure != null) {
                 return
             }
-            val blockedFor = session.rateLimitRemainingMs()
-            if (blockedFor > 0L) {
-                prefs.setTunnelWanted(false)
-                publishRateLimitLocked(blockedFor)
-                return
+            if (!isNamed) {
+                val blockedFor = session.rateLimitRemainingMs()
+                if (blockedFor > 0L) {
+                    prefs.setTunnelWanted(false)
+                    publishRateLimitLocked(blockedFor)
+                    return
+                }
             }
             if (!isAutoRestart && !session.canStartFresh()) {
                 return
@@ -123,7 +211,7 @@ object ShareHub {
                 publish(stateFlow.value.copy(tunnelPhase = TunnelPhase.BinaryMissing, publicUrl = null))
                 return
             }
-            val generation = session.beginTunnel(autoRestart = isAutoRestart) ?: return
+            val generation = session.beginTunnel(autoRestart = isAutoRestart, named = isNamed) ?: return
             healthTracker.reset()
             prefs.setTunnelWanted(true)
             val previousRunner = runner
@@ -137,41 +225,73 @@ object ShareHub {
                 ),
             )
             val port = server?.port ?: return
-            Triple("http://127.0.0.1:$port", generation, previousRunner)
+            TunnelLaunchInfo("http://127.0.0.1:$port", generation, previousRunner, isNamed, token, customUrl)
         }
-        val (origin, generation, previousRunner) = launchInfo
-        previousRunner?.stop()
+        launchInfo.previousRunner?.stop()
         val dnsServers = NetInfo.dnsServers(app)
         val selectedEdge = NetInfo.edgeIpVersion(app)
         val cloudflared = CloudflaredRunner(app)
         synchronized(this) {
-            if (!session.isCurrent(generation)) {
+            if (!session.isCurrent(launchInfo.generation)) {
                 return
             }
             runner = cloudflared
             edgeIpVersion = selectedEdge
-            session.appendLog(generation, "edge-ip-version $selectedEdge")
+            val modeTag = if (launchInfo.named) "named-tunnel" else "quick-tunnel"
+            session.appendLog(launchInfo.generation, "$modeTag edge-ip-version $selectedEdge")
             publish(stateFlow.value.copy(tunnelLog = session.log, publicUrl = session.publicUrl))
-            scheduleStartupTimeoutLocked(generation)
+            scheduleStartupTimeoutLocked(launchInfo.generation)
         }
         try {
-            cloudflared.start(
-                originUrl = origin,
-                dnsServers = dnsServers,
-                edgeIpVersion = selectedEdge,
-                onLog = { line -> onLog(generation, line) },
-                onUrl = { url -> onUrl(generation, url) },
-                onExit = { code -> onExit(generation, code) },
-            )
+            if (launchInfo.named) {
+                cloudflared.startNamed(
+                    token = launchInfo.token,
+                    dnsServers = dnsServers,
+                    edgeIpVersion = selectedEdge,
+                    onLog = { line -> onLog(launchInfo.generation, line) },
+                    onConnected = { onNamedConnected(launchInfo.generation, launchInfo.customUrl) },
+                    onExit = { code -> onExit(launchInfo.generation, code, named = true) },
+                )
+            } else {
+                cloudflared.start(
+                    originUrl = launchInfo.origin,
+                    dnsServers = dnsServers,
+                    edgeIpVersion = selectedEdge,
+                    onLog = { line -> onLog(launchInfo.generation, line) },
+                    onUrl = { url -> onUrl(launchInfo.generation, url) },
+                    onExit = { code -> onExit(launchInfo.generation, code, named = false) },
+                )
+            }
         } catch (error: IOException) {
             val work = synchronized(this) {
                 captureFailure(
-                    generation,
+                    launchInfo.generation,
                     FailureKind.PROCESS_EXIT,
                     error.message ?: app.getString(R.string.tunnel_failed),
                 )
             }
             finishFailure(work)
+        }
+    }
+
+    private fun onNamedConnected(generation: Int, customUrl: String?) {
+        if (customUrl != null) {
+            onUrl(generation, customUrl)
+            return
+        }
+        synchronized(this) {
+            if (!session.markNamedConnectedWithoutUrl(generation)) {
+                return
+            }
+            healthTracker.reset()
+            publish(
+                stateFlow.value.copy(
+                    tunnelPhase = TunnelPhase.Up,
+                    publicUrl = null,
+                    error = null,
+                    tunnelLog = session.log,
+                ),
+            )
         }
     }
 
@@ -210,6 +330,7 @@ object ShareHub {
 
     private fun release(clearWanted: Boolean, error: String? = null) {
         val current = synchronized(this) {
+            idleSerial += 1
             session.releaseAll()
             healthTracker.reset()
             if (clearWanted) {
@@ -239,6 +360,9 @@ object ShareHub {
             log = { line -> android.util.Log.i(TAG, line) },
             authFailDelayMs = 200L,
             preview = AndroidJpegPreview.get(app),
+            readOnly = { prefs.currentReadOnly() },
+            notes = noteStore,
+            activity = activityLog,
         )
         try {
             http.start()
@@ -250,6 +374,7 @@ object ShareHub {
         server = http
         session.markServerRunning(true)
         acquireLocks()
+        scheduleIdleCheckLocked()
         publish(
             stateFlow.value.copy(
                 phase = ServerPhase.RUNNING,
@@ -259,6 +384,39 @@ object ShareHub {
             ),
         )
         return null
+    }
+
+    private fun scheduleIdleCheckLocked() {
+        val serial = ++idleSerial
+        main.postDelayed({ runIdleCheck(serial) }, IDLE_CHECK_INTERVAL_MS)
+    }
+
+    private fun runIdleCheck(serial: Int) {
+        val stopMinutes = synchronized(this) {
+            if (serial != idleSerial) {
+                return
+            }
+            val active = server ?: return
+            val limitMinutes = prefs.currentAutoStopMinutes()
+            if (limitMinutes > 0) {
+                val idleMs = System.currentTimeMillis() - active.lastActivityEpochMs
+                if (idleMs >= limitMinutes * 60_000L) {
+                    limitMinutes
+                } else {
+                    scheduleIdleCheckLocked()
+                    0
+                }
+            } else {
+                scheduleIdleCheckLocked()
+                0
+            }
+        }
+        if (stopMinutes > 0) {
+            release(
+                clearWanted = true,
+                error = app.getString(R.string.auto_stop_triggered, stopMinutes),
+            )
+        }
     }
 
     private fun onLog(generation: Int, line: String) {
@@ -275,25 +433,27 @@ object ShareHub {
 
     private fun onUrl(generation: Int, url: String) {
         synchronized(this) {
-            if (!session.acceptUrl(generation, url)) {
+            if (!session.acceptUrlImmediately(generation, url)) {
                 return
             }
             healthTracker.reset()
+            prefs.setTunnelCooldown(0L, 0)
             publish(
                 stateFlow.value.copy(
-                    tunnelPhase = TunnelPhase.Confirming,
+                    tunnelPhase = TunnelPhase.Up,
                     publicUrl = url,
                     error = null,
                     tunnelLog = session.log,
+                    rateLimited = false,
                 ),
             )
-            scheduleHealthCheckLocked(generation = generation, delayMs = TunnelTiming.CONFIRM_INITIAL_DELAY_MS)
+            scheduleHealthCheckLocked(generation = generation, delayMs = TunnelTiming.HEALTH_INTERVAL_MS)
         }
     }
 
-    private fun onExit(generation: Int, code: Int) {
+    private fun onExit(generation: Int, code: Int, named: Boolean = false) {
         val work = synchronized(this) {
-            val remaining = session.rateLimitRemainingMs()
+            val remaining = if (named) 0L else session.rateLimitRemainingMs()
             if (remaining > 0L) {
                 captureFailure(
                     generation,
@@ -497,6 +657,7 @@ object ShareHub {
                     app.getString(R.string.tunnel_rate_limited, cooldownSeconds(remainingMs)),
                 ),
                 error = null,
+                rateLimited = true,
             ),
         )
     }
@@ -538,6 +699,7 @@ object ShareHub {
                         publicUrl = null,
                         tunnelLog = session.log,
                         error = null,
+                        rateLimited = standalone,
                     ),
                 )
             }
@@ -664,6 +826,7 @@ object ShareHub {
 
     private const val TAG = "QuickTemp"
     private const val MAX_CONSECUTIVE_FAILURES = 3
-    private const val MAX_AUTO_RESTARTS = 2
+    private const val MAX_AUTO_RESTARTS = 0
     private const val AUTO_RESTART_DELAY_MS = 5_000L
+    private const val IDLE_CHECK_INTERVAL_MS = 30_000L
 }

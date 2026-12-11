@@ -9,7 +9,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 
-internal const val PRODUCT_VERSION = "0.1.18"
+internal const val PRODUCT_VERSION = "0.1.19"
 internal const val SERVER_PRODUCT = "QuickTempOpenServer/$PRODUCT_VERSION"
 
 /** same-origin keeps a same-origin form POST's Origin intact. no-referrer turns it into the literal "null". */
@@ -71,10 +71,18 @@ internal class HttpRequest(
     val query: Map<String, String>,
     val headers: Map<String, String>,
     val body: InputStream,
+    val version: String = "HTTP/1.1",
 )
 
-internal class HttpReply(private val output: OutputStream) {
+internal class HttpReply(
+    private val output: OutputStream,
+    var keepAlive: Boolean = false,
+) {
     var started: Boolean = false
+        private set
+    var lastStatus: Int = 0
+        private set
+    var mustClose: Boolean = false
         private set
 
     fun send(
@@ -258,6 +266,8 @@ internal class HttpReply(private val output: OutputStream) {
         output.write(head.toString().toByteArray(Charsets.ISO_8859_1))
         output.flush()
         started = true
+        lastStatus = status
+        mustClose = true
         return ChunkedOutputStream(output)
     }
 
@@ -266,7 +276,13 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("HTTP/1.1 ").append(status).append(' ').append(reasonPhrase(status)).append("\r\n")
         head.append("Content-Type: ").append(contentType).append("\r\n")
         head.append("Content-Length: ").append(length).append("\r\n")
-        head.append("Connection: close\r\n")
+        if (keepAlive && !mustClose) {
+            head.append("Connection: keep-alive\r\n")
+            head.append("Keep-Alive: timeout=15, max=64\r\n")
+        } else {
+            head.append("Connection: close\r\n")
+            mustClose = true
+        }
         head.append("Server: ").append(SERVER_PRODUCT).append("\r\n")
         head.append("Referrer-Policy: ").append(REFERRER_POLICY).append("\r\n")
         head.append("X-Content-Type-Options: nosniff\r\n")
@@ -279,6 +295,7 @@ internal class HttpReply(private val output: OutputStream) {
         head.append("\r\n")
         output.write(head.toString().toByteArray(Charsets.ISO_8859_1))
         started = true
+        lastStatus = status
     }
 }
 
@@ -325,6 +342,7 @@ internal fun readHttpRequest(input: InputStream, maxUpload: Long): HttpRequest {
         throw StoreException(400, "請求不完整")
     }
     val method = parts[0].uppercase()
+    val version = parts.getOrNull(2)?.uppercase() ?: "HTTP/1.1"
     val decoded = Paths.decodeRequestTarget(parts[1]) ?: throw StoreException(400, "路徑唔合法")
     val headers = LinkedHashMap<String, String>()
     for (index in 1 until lines.size) {
@@ -349,7 +367,7 @@ internal fun readHttpRequest(input: InputStream, maxUpload: Long): HttpRequest {
         length != null && length > 0L -> LimitedInputStream(input, length)
         else -> EmptyBody
     }
-    return HttpRequest(method, decoded.first, decoded.second, headers, body)
+    return HttpRequest(method, decoded.first, decoded.second, headers, body, version)
 }
 
 internal fun readSmallBody(request: HttpRequest, max: Int): ByteArray {

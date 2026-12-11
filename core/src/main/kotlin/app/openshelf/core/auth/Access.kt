@@ -56,6 +56,11 @@ internal class SessionStore(
     }
 
     @Synchronized
+    fun revoke(token: String) {
+        sessions.remove(token)
+    }
+
+    @Synchronized
     fun clear() {
         sessions.clear()
         previews.clear()
@@ -233,6 +238,12 @@ internal class AccessGuard(
             return false
         }
         return sessions.validPreview(token, currentFingerprint())
+    }
+
+    fun revokeSession(headers: Map<String, String>) {
+        val cookie = headers["cookie"] ?: return
+        val session = cookieValue(cookie, ShareDefaults.SESSION_COOKIE) ?: return
+        sessions.revoke(session)
     }
 
     fun clearSessions() {

@@ -73,10 +73,15 @@ internal fun handleWebDav(
     request: HttpRequest,
     store: FileStore,
     locks: DavLockManager = DavLockManager(),
+    readOnly: Boolean = false,
 ) {
     if (request.method == "OPTIONS") {
         reply.send(200, ByteArray(0), TEXT, davHeaders())
         return
+    }
+    if (readOnly && request.method in setOf("PUT", "DELETE", "MKCOL", "MOVE", "COPY", "LOCK", "UNLOCK")) {
+        discard(request)
+        throw StoreException(403, "伺服器目前為唯讀模式")
     }
     val location = davLocation(request.path)
     when (request.method) {
